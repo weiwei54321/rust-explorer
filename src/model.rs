@@ -1,0 +1,507 @@
+//! 共用資料模型：所有模組都只透過這裡的型別溝通。
+//! UI 只「讀」狀態並送出 `Action`；真正的狀態變更都在 `app.rs`。
+
+use std::collections::HashSet;
+use std::path::{Path, PathBuf};
+use std::time::SystemTime;
+
+use crate::backend::{icons::IconCache, listing::Loader, ops::Ops, places::Places};
+use crate::settings::Settings;
+
+// ───────────── 位置 ─────────────
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub enum Location {
+    /// 常用
+    Home,
+    /// 圖庫（圖片資料夾中所有圖片，依日期）
+    Gallery,
+    /// 本機
+    ThisPc,
+    /// 網路
+    Network,
+    Path(PathBuf),
+}
+
+impl Location {
+    pub fn title(&self) -> String {
+        match self {
+            Location::Home => "常用".into(),
+            Location::Gallery => "圖庫".into(),
+            Location::ThisPc => "本機".into(),
+            Location::Network => "網路".into(),
+            Location::Path(p) => crate::backend::places::display_name(p),
+        }
+    }
+
+    pub fn path(&self) -> Option<&Path> {
+        match self {
+            Location::Path(p) => Some(p),
+            _ => None,
+        }
+    }
+
+    /// 上一層；磁碟根目錄的上一層是「本機」。
+    pub fn parent(&self) -> Option<Location> {
+        match self {
+            Location::Path(p) => Some(match p.parent() {
+                Some(pp) if !pp.as_os_str().is_empty() => Location::Path(pp.to_path_buf()),
+                _ if p.to_string_lossy().starts_with(r"\\") => Location::Network,
+                _ => Location::ThisPc,
+            }),
+            _ => None,
+        }
+    }
+
+    /// 網址列的麵包屑，由外到內。
+    pub fn breadcrumbs(&self) -> Vec<(String, Location)> {
+        let mut out = vec![(self.title(), self.clone())];
+        let mut cur = self.clone();
+        while let Some(p) = cur.parent() {
+            out.push((p.title(), p.clone()));
+            cur = p;
+        }
+        out.reverse();
+        out
+    }
+
+    pub fn icon(&self) -> IconKey {
+        match self {
+            Location::Home => IconKey::Shell("shell:::{f874310e-b6b7-47dc-bc84-b9e6b38f5903}"),
+            Location::Gallery => IconKey::Shell("shell:::{e88865ea-0e1c-4e20-9aa6-edcd0212c87c}"),
+            Location::ThisPc => IconKey::Shell("shell:::{20D04FE0-3AEA-1069-A2D8-08002B30309D}"),
+            Location::Network => IconKey::Shell("shell:::{F02C1A0D-BE21-4350-88B0-7367FC96EF3C}"),
+            Location::Path(p) => IconKey::Path(p.clone()),
+        }
+    }
+}
+
+// ───────────── 項目 ─────────────
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum EntryKind {
+    Folder,
+    File,
+    Drive,
+}
+
+#[derive(Clone, Debug)]
+pub struct Entry {
+    /// 顯示名稱（含副檔名；是否隱藏副檔名由 UI 用 `display_name()` 決定）
+    pub name: String,
+    pub path: PathBuf,
+    pub kind: EntryKind,
+    pub size: Option<u64>,
+    pub modified: Option<SystemTime>,
+    pub created: Option<SystemTime>,
+    /// 類型說明，例如「檔案資料夾」「PNG 檔案」
+    pub type_name: String,
+    pub hidden: bool,
+    /// 磁碟才有
+    pub drive: Option<DriveInfo>,
+}
+
+impl Entry {
+    pub fn is_dir(&self) -> bool {
+        matches!(self.kind, EntryKind::Folder | EntryKind::Drive)
+    }
+    /// 小寫副檔名，不含點；資料夾回傳空字串
+    pub fn ext(&self) -> String {
+        if self.is_dir() {
+            return String::new();
+        }
+        self.path.extension().map(|e| e.to_string_lossy().to_lowercase()).unwrap_or_default()
+    }
+    pub fn display_name(&self, show_ext: bool) -> &str {
+        if self.is_dir() {
+            return &self.name;
+        }
+        let is_lnk = self.name.len() > 4 && self.name.to_ascii_lowercase().ends_with(".lnk");
+        if show_ext && !is_lnk {
+            return &self.name;
+        }
+        match self.name.rfind('.') {
+            Some(i) if i > 0 => &self.name[..i],
+            _ => &self.name,
+        }
+    }
+    pub fn is_image(&self) -> bool {
+        matches!(
+            self.ext().as_str(),
+            "png" | "jpg" | "jpeg" | "gif" | "bmp" | "webp" | "tif" | "tiff" | "ico" | "heic" | "avif" | "jfif"
+        )
+    }
+    pub fn is_video(&self) -> bool {
+        matches!(self.ext().as_str(), "mp4" | "mkv" | "mov" | "avi" | "webm" | "wmv" | "m4v" | "flv")
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct DriveInfo {
+    pub total: u64,
+    pub free: u64,
+    pub filesystem: String,
+}
+
+// ───────────── 圖示 ─────────────
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub enum IconKey {
+    /// 該路徑真正的圖示（已知資料夾、exe、捷徑、磁碟…）
+    Path(PathBuf),
+    /// 依副檔名（小寫、不含點）共用
+    Ext(String),
+    /// 一般黃色資料夾
+    Folder,
+    /// Shell 剖析名稱（虛擬資料夾）
+    Shell(&'static str),
+    /// 內容縮圖；第二個值是修改時間（秒），檔案變更後會重新產生
+    Thumb(PathBuf, u64),
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct IconTex {
+    pub id: eframe::egui::TextureId,
+    /// 圖片實際像素大小（縮圖可能不是正方形）
+    pub size: eframe::egui::Vec2,
+    /// true = 內容縮圖（畫的時候保持比例、可加邊框）
+    pub is_thumb: bool,
+}
+
+// ───────────── 檢視設定 ─────────────
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ViewMode {
+    ExtraLarge,
+    Large,
+    Medium,
+    Small,
+    List,
+    Details,
+    Tiles,
+    Content,
+}
+
+impl ViewMode {
+    pub const ALL: [ViewMode; 8] = [
+        ViewMode::ExtraLarge,
+        ViewMode::Large,
+        ViewMode::Medium,
+        ViewMode::Small,
+        ViewMode::List,
+        ViewMode::Details,
+        ViewMode::Tiles,
+        ViewMode::Content,
+    ];
+    pub fn label(self) -> &'static str {
+        match self {
+            ViewMode::ExtraLarge => "超大圖示",
+            ViewMode::Large => "大圖示",
+            ViewMode::Medium => "中圖示",
+            ViewMode::Small => "小圖示",
+            ViewMode::List => "清單",
+            ViewMode::Details => "詳細資料",
+            ViewMode::Tiles => "並排",
+            ViewMode::Content => "內容",
+        }
+    }
+    /// 圖示邊長（點）
+    pub fn icon_size(self) -> f32 {
+        match self {
+            ViewMode::ExtraLarge => 256.0,
+            ViewMode::Large => 96.0,
+            ViewMode::Medium | ViewMode::Tiles => 48.0,
+            ViewMode::Content => 32.0,
+            ViewMode::Small | ViewMode::List | ViewMode::Details => 16.0,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SortKey {
+    Name,
+    Modified,
+    Type,
+    Size,
+    Created,
+}
+
+impl SortKey {
+    pub const ALL: [SortKey; 5] =
+        [SortKey::Name, SortKey::Modified, SortKey::Type, SortKey::Size, SortKey::Created];
+    pub fn label(self) -> &'static str {
+        match self {
+            SortKey::Name => "名稱",
+            SortKey::Modified => "修改日期",
+            SortKey::Type => "類型",
+            SortKey::Size => "大小",
+            SortKey::Created => "建立日期",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum FileCategory {
+    Folder,
+    Document,
+    Image,
+    Video,
+    Audio,
+    Archive,
+    Code,
+    Program,
+    Other,
+}
+
+impl FileCategory {
+    pub const ALL: [FileCategory; 9] = [
+        FileCategory::Folder,
+        FileCategory::Document,
+        FileCategory::Image,
+        FileCategory::Video,
+        FileCategory::Audio,
+        FileCategory::Archive,
+        FileCategory::Code,
+        FileCategory::Program,
+        FileCategory::Other,
+    ];
+    pub fn label(self) -> &'static str {
+        match self {
+            FileCategory::Folder => "資料夾",
+            FileCategory::Document => "文件",
+            FileCategory::Image => "圖片",
+            FileCategory::Video => "影片",
+            FileCategory::Audio => "音樂",
+            FileCategory::Archive => "壓縮檔",
+            FileCategory::Code => "程式碼",
+            FileCategory::Program => "應用程式",
+            FileCategory::Other => "其他",
+        }
+    }
+}
+
+// ───────────── 分頁 ─────────────
+
+#[derive(Clone, Debug, Default)]
+pub struct Selection {
+    pub set: HashSet<PathBuf>,
+    /// Shift 範圍選取的起點
+    pub anchor: Option<PathBuf>,
+    /// 鍵盤焦點所在
+    pub focus: Option<PathBuf>,
+}
+
+impl Selection {
+    pub fn single(p: PathBuf) -> Self {
+        Selection { set: HashSet::from([p.clone()]), anchor: Some(p.clone()), focus: Some(p) }
+    }
+    pub fn contains(&self, p: &Path) -> bool {
+        self.set.contains(p)
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct RenameState {
+    pub path: PathBuf,
+    pub text: String,
+    /// 第一個 frame 要取得焦點並只選取主檔名；處理完由 files.rs 設為 false
+    pub needs_focus: bool,
+}
+
+/// 分組後的一段。`start..end` 是 `Tab::visible` 的索引範圍。
+#[derive(Clone, Debug)]
+pub struct Group {
+    pub label: String,
+    pub start: usize,
+    pub end: usize,
+}
+
+pub struct Tab {
+    pub id: u64,
+    pub location: Location,
+    pub back: Vec<Location>,
+    pub forward: Vec<Location>,
+
+    /// 載入到的原始資料
+    pub entries: Vec<Entry>,
+    /// 經過隱藏檔／篩選／排序後，要顯示的 `entries` 索引
+    pub visible: Vec<usize>,
+    /// 沒有分組時是空的
+    pub groups: Vec<Group>,
+    pub loader: Option<Loader>,
+    /// 重新整理時先收在這裡，完成後一次替換，避免畫面閃爍
+    pub pending: Option<Vec<Entry>>,
+    pub loading: bool,
+    pub error: Option<String>,
+
+    pub selection: Selection,
+    pub rename: Option<RenameState>,
+    /// 要捲動到可見範圍的項目；files.rs 處理後清掉
+    pub scroll_to: Option<PathBuf>,
+
+    pub view: ViewMode,
+    pub sort: SortKey,
+    pub ascending: bool,
+    pub group_by: Option<SortKey>,
+    pub filter: HashSet<FileCategory>,
+
+    /// 搜尋框內容（輸入中）
+    pub search_text: String,
+    /// 正在顯示哪個關鍵字的搜尋結果；None = 一般瀏覽
+    pub search_active: Option<String>,
+}
+
+impl Tab {
+    pub fn title(&self) -> String {
+        match &self.search_active {
+            Some(q) => format!("{q} - 搜尋結果"),
+            None => self.location.title(),
+        }
+    }
+    pub fn visible_entry(&self, i: usize) -> &Entry {
+        &self.entries[self.visible[i]]
+    }
+    pub fn selected_entries(&self) -> Vec<&Entry> {
+        self.visible.iter().map(|&i| &self.entries[i]).filter(|e| self.selection.contains(&e.path)).collect()
+    }
+    /// 已選取的路徑，依畫面順序。只含畫面上看得到的項目，否則刪除會波及使用者看不見的檔案。
+    /// 常用／本機頁的項目不在 entries 裡，由 home.rs 負責剔除不在畫面上的選取。
+    pub fn selected_paths(&self) -> Vec<PathBuf> {
+        if self.search_active.is_none() && matches!(self.location, Location::Home | Location::ThisPc) {
+            let mut v: Vec<_> = self.selection.set.iter().cloned().collect();
+            v.sort();
+            return v;
+        }
+        self.selected_entries().iter().map(|e| e.path.clone()).collect()
+    }
+}
+
+// ───────────── Action ─────────────
+
+#[derive(Clone, Debug)]
+pub enum MenuTarget {
+    /// 右鍵點在檔案／資料夾上
+    Items(Vec<PathBuf>),
+    /// 右鍵點在空白處
+    Background,
+}
+
+#[derive(Clone, Debug)]
+pub struct ContextMenu {
+    pub pos: eframe::egui::Pos2,
+    pub target: MenuTarget,
+    /// 開啟當下的 frame 編號，避免同一次點擊立刻把它關掉
+    pub opened_frame: u64,
+}
+
+#[derive(Clone, Debug)]
+pub enum Action {
+    // 導覽
+    Navigate(Location),
+    NavigateText(String),
+    Back,
+    Forward,
+    Up,
+    Refresh,
+    // 分頁
+    NewTab(Option<Location>),
+    CloseTab(usize),
+    ActivateTab(usize),
+    /// 把分頁從 .0 移到 .1
+    MoveTab(usize, usize),
+    // 檢視
+    SetView(ViewMode),
+    SetSort(SortKey),
+    SetAscending(bool),
+    SetGroup(Option<SortKey>),
+    ToggleFilter(FileCategory),
+    ClearFilter,
+    ToggleHidden,
+    ToggleExtensions,
+    ToggleDetailsPane,
+    ToggleCheckboxes,
+    // 搜尋（空字串 = 結束搜尋）
+    Search(String),
+    // 選取
+    Select(Selection),
+    SelectAll,
+    SelectNone,
+    InvertSelection,
+    // 檔案操作（沒帶路徑的都作用在目前選取）
+    Open(Vec<PathBuf>),
+    OpenWith(PathBuf),
+    OpenTerminal(PathBuf),
+    /// 在檔案所在資料夾中選取它
+    RevealInFolder(PathBuf),
+    Cut,
+    Copy,
+    Paste,
+    CopyPathText,
+    Delete { permanent: bool },
+    StartRename,
+    CommitRename { path: PathBuf, new_name: String },
+    CancelRename,
+    NewFolder,
+    NewTextFile,
+    Compress,
+    Extract(PathBuf),
+    Share,
+    Properties(Vec<PathBuf>),
+    Undo,
+    Redo,
+    /// 拖放：copy=false 為移動
+    DropFiles { paths: Vec<PathBuf>, dest: PathBuf, copy: bool },
+    /// 拖曳離開視窗，交給 OLE 拖放
+    DragOut(Vec<PathBuf>),
+    // 快速存取
+    Pin(PathBuf),
+    Unpin(PathBuf),
+    AddFavorite(PathBuf),
+    RemoveFavorite(PathBuf),
+    RemoveRecent(PathBuf),
+    // 選單
+    ShowMenu(ContextMenu),
+    CloseMenu,
+    /// 系統原生的完整右鍵選單
+    ShowNativeMenu(MenuTarget),
+}
+
+// ───────────── 全域狀態 ─────────────
+
+pub struct Toast {
+    pub text: String,
+    pub is_error: bool,
+    /// egui 時間（秒）
+    pub until: f64,
+}
+
+pub struct AppState {
+    pub tabs: Vec<Tab>,
+    pub active: usize,
+    pub settings: Settings,
+    pub icons: IconCache,
+    pub places: Places,
+    pub ops: Ops,
+    /// 已剪下、要畫成半透明的項目
+    pub cut: HashSet<PathBuf>,
+    /// 剪貼簿目前是否有檔案可貼上（每次視窗取得焦點時更新）
+    pub can_paste: bool,
+    pub context_menu: Option<ContextMenu>,
+    pub toasts: Vec<Toast>,
+    /// app.rs 設為 true 時，chrome.rs 讓網址列進入編輯並取得焦點，然後設回 false
+    pub focus_address: bool,
+    /// 同上，搜尋框
+    pub focus_search: bool,
+    /// 主視窗 HWND
+    pub hwnd: isize,
+}
+
+impl AppState {
+    pub fn tab(&self) -> &Tab {
+        &self.tabs[self.active]
+    }
+    pub fn tab_mut(&mut self) -> &mut Tab {
+        let i = self.active;
+        &mut self.tabs[i]
+    }
+}
