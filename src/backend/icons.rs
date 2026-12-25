@@ -287,7 +287,8 @@ impl IconCache {
     ) -> Option<IconTex> {
         let mtime = modified.and_then(|t| t.duration_since(SystemTime::UNIX_EPOCH).ok()).map_or(0, |d| d.as_secs());
         if is_dir {
-            if self.has_custom_icon(path, mtime)
+            if super::zipfs::inside(path).is_none()
+                && self.has_custom_icon(path, mtime)
                 && let Some(t) = self.get(&IconKey::Path(path.to_path_buf()), px)
             {
                 return Some(t);
@@ -296,6 +297,9 @@ impl IconCache {
         }
 
         let ext = path.extension().map(|e| e.to_string_lossy().to_lowercase()).unwrap_or_default();
+        if super::zipfs::inside(path).is_some() {
+            return self.get(&IconKey::Ext(ext), px);
+        }
         if icon_is_per_file(&ext) {
             self.forget_if_changed(path, mtime);
             if let Some(t) = self.get(&IconKey::Path(path.to_path_buf()), px) {

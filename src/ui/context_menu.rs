@@ -14,6 +14,8 @@ use eframe::egui::{
 
 use super::text_clipped;
 use crate::model::*;
+use crate::plugins::{Plugin, Plugins, Tool};
+use crate::tags;
 use crate::theme::{self, g};
 
 const WIDTH: f32 = 280.0;
@@ -42,18 +44,20 @@ struct Item {
     label: String,
     hint: &'static str,
     enabled: bool,
+    /// 圖示的顏色；None = 跟文字一樣
+    tint: Option<Color32>,
     kind: Kind,
 }
 
 impl Item {
     fn cmd(icon: &'static str, label: &str, hint: &'static str, action: Action) -> Self {
-        Item { icon, label: label.into(), hint, enabled: true, kind: Kind::Cmd(vec![action]) }
+        Item { icon, label: label.into(), hint, enabled: true, tint: None, kind: Kind::Cmd(vec![action]) }
     }
     fn sub(icon: &'static str, label: &str, items: Vec<Item>) -> Self {
-        Item { icon, label: label.into(), hint: "", enabled: true, kind: Kind::Sub(items) }
+        Item { icon, label: label.into(), hint: "", enabled: true, tint: None, kind: Kind::Sub(items) }
     }
     fn sep() -> Self {
-        Item { icon: "", label: String::new(), hint: "", enabled: false, kind: Kind::Sep }
+        Item { icon: "", label: String::new(), hint: "", enabled: false, tint: None, kind: Kind::Sep }
     }
     fn on(mut self, enabled: bool) -> Self {
         self.enabled = enabled;
@@ -95,6 +99,11 @@ struct Info {
     extensions: bool,
     checkboxes: bool,
     details_pane: bool,
+    /// 目標在這個 ZIP 裡面
+    zip: Option<PathBuf>,
+    plugins: Plugins,
+    tag: Option<usize>,
+    has_tag: bool,
 }
 
 struct Menu {
@@ -108,7 +117,27 @@ fn is_archive(p: &Path) -> bool {
 }
 
 fn build(i: &Info) -> Menu {
-    if i.paths.is_empty() { background(i) } else { for_items(i) }
+    match &i.zip {
+        _ if i.paths.is_empty() => background(i),
+        Some(zip) => in_zip(i, zip),
+        None => for_items(i),
+    }
+}
+
+/// ZIP 裡的項目是唯讀的，只能開啟、複製或解出來。
+fn in_zip(i: &Info, zip: &Path) -> Menu {
+    let mut v = vec![Item::cmd(g::OPEN, "開啟", "Enter", Action::Open(i.paths.clone()))];
+    if let ([d], 1) = (i.paths.as_slice(), i.dirs) {
+        v.push(Item::cmd(g::NEW_WINDOW, "在新分頁中開啟", "", Action::NewTab(Some(Location::Path(d.clone())))));
+    }
+    v.push(Item::sep());
+    v.push(Item::cmd(g::COPY, "複製", "Ctrl+C", Action::Copy));
+    if let Some(dest) = zip.parent() {
+        let a = Action::DropFiles { paths: i.paths.clone(), dest: dest.to_path_buf(), copy: true };
+        v.push(Item::cmd(g::FOLDER_OPEN, "解壓縮到 ZIP 所在的資料夾", "", a));
+    }
+    v.push(Item::cmd(g::LINK, "複製路徑", "Ctrl+Shift+C", Action::CopyPathText));
+    Menu { icons: vec![], items: v }
 }
 
 fn for_items(i: &Info) -> Menu {
@@ -125,6 +154,9 @@ fn for_items(i: &Info) -> Menu {
         Item::cmd(g::DELETE, "刪除", "Delete", Action::Delete { permanent: false }).on(movable),
     ];
     let mut v = vec![Item::cmd(g::OPEN, "開啟", "Enter", Action::Open(i.paths.clone()))];
+    if i.plugins.on(Plugin::QuickLook) {
+        v.push(Item::cmd(g::EYE, "快速預覽", "空白鍵", Action::TogglePreview));
+    }
     if let Some(d) = &dir {
         v.push(Item::cmd(g::NEW_WINDOW, "在新分頁中開啟", "", Action::NewTab(Some(Location::Path(d.clone())))));
     }
@@ -159,6 +191,23 @@ fn for_items(i: &Info) -> Menu {
         v.push(Item::cmd(g::FOLDER_OPEN, "全部解壓縮…", "", Action::Extract(f)));
     }
     v.push(Item::cmd(g::LINK, "複製路徑", "Ctrl+Shift+C", Action::CopyPathText));
+    if i.plugins.on(Plugin::Tags) {
+        let mut colors: Vec<Item> = tags::COLORS
+            .iter()
+            .enumerate()
+            .map(|(k, (name, c))| {
+                let icon = if i.tag == Some(k) { g::CHECK } else { g::TAG };
+                Item { tint: Some(*c), ..Item::cmd(icon, name, "", Action::SetTag(i.paths.clone(), Some(k))) }
+            })
+            .collect();
+        colors.push(Item::sep());
+        colors.push(Item::cmd("", "移除標籤", "", Action::SetTag(i.paths.clone(), None)).on(i.has_tag));
+        v.push(Item::sub(g::TAG, "顏色標籤", colors));
+    }
+    let more = tools(i, dir.is_some());
+    if !more.is_empty() {
+        v.push(Item::sub(g::GEAR, "工具", more));
+    }
     if let Some(d) = dir {
         v.push(Item::cmd(g::TERMINAL, "在終端機中開啟", "", Action::OpenTerminal(d)));
     }
@@ -166,6 +215,25 @@ fn for_items(i: &Info) -> Menu {
     v.push(Item::sep());
     v.push(Item::cmd(g::MORE, "顯示更多選項", "", Action::ShowNativeMenu(MenuTarget::Items(i.paths.clone()))));
     Menu { icons, items: v }
+}
+
+/// 其他插件集中在「工具」子選單，主選單才不會太長。
+fn tools(i: &Info, one_dir: bool) -> Vec<Item> {
+    let mut v = vec![];
+    let mut add = |p: Plugin, ok: bool, label: &str, a: Action| {
+        if i.plugins.on(p) && ok {
+            v.push(Item::cmd(p.glyph(), label, "", a));
+        }
+    };
+    let files = i.paths.len() - i.dirs.min(i.paths.len());
+    add(Plugin::Shelf, !i.paths.is_empty() && !i.has_drive, "加入暫存籃", Action::ShelfAdd(i.paths.clone()));
+    add(Plugin::BatchRename, i.paths.len() > 1 && i.listed && !i.has_drive, "批次重新命名…", Action::OpenTool(Tool::BatchRename));
+    add(Plugin::Checksum, i.paths.len() == 1 && files == 1, "檔案雜湊值…", Action::OpenTool(Tool::Checksum));
+    let folder = one_dir || i.paths.is_empty() && i.dir.is_some();
+    add(Plugin::DiskMap, folder, "空間分析…", Action::OpenTool(Tool::DiskMap));
+    add(Plugin::Duplicates, i.paths.is_empty() && i.dir.is_some(), "尋找重複檔案…", Action::OpenTool(Tool::Duplicates));
+    add(Plugin::BatchRename, i.paths.is_empty() && i.dir.is_some(), "批次重新命名…", Action::OpenTool(Tool::BatchRename));
+    v
 }
 
 fn background(i: &Info) -> Menu {
@@ -224,6 +292,10 @@ fn background(i: &Info) -> Menu {
             ],
         ));
         v.push(Item::cmd(g::TERMINAL, "在終端機中開啟", "", Action::OpenTerminal(d.clone())));
+        let more = tools(i, false);
+        if !more.is_empty() {
+            v.push(Item::sub(g::GEAR, "工具", more));
+        }
         v.push(Item::cmd(g::PROPERTIES, "內容", "", Action::Properties(vec![d.clone()])));
         v.push(Item::sep());
         v.push(Item::cmd(g::MORE, "顯示更多選項", "", Action::ShowNativeMenu(MenuTarget::Background)));
@@ -248,6 +320,8 @@ fn uses_selection(a: &Action) -> bool {
             | Action::StartRename
             | Action::Compress
             | Action::Share
+            | Action::TogglePreview
+            | Action::OpenTool(_)
     )
 }
 
@@ -333,6 +407,7 @@ fn gather(st: &AppState, target: &MenuTarget) -> Info {
         extensions: st.settings.show_extensions,
         checkboxes: st.settings.checkboxes,
         details_pane: st.settings.details_pane,
+        plugins: st.settings.plugins,
         ..Info::default()
     };
     if paths.is_empty() {
@@ -355,6 +430,9 @@ fn gather(st: &AppState, target: &MenuTarget) -> Info {
     }
     info.has_drive = paths.iter().any(|p| p.parent().is_none());
     info.scattered = searching || matches!(tab.location, Location::Home | Location::Gallery);
+    info.zip = paths.first().and_then(|p| crate::backend::zipfs::inside(p));
+    info.tag = paths.first().and_then(|p| st.tags.get(p)).filter(|&c| paths.iter().all(|p| st.tags.get(p) == Some(c)));
+    info.has_tag = !st.tags.is_empty() && paths.iter().any(|p| st.tags.get(p).is_some());
     if let [p] = paths.as_slice() {
         info.pinned = st.places.is_pinned(p);
         info.favorite = st.places.is_favorite(p);
@@ -605,10 +683,10 @@ fn panel(ctx: &Context, name: &'static str, rect: Rect, add: impl FnOnce(&mut Ui
         .sense(Sense::CLICK | Sense::DRAG)
         .show(ctx, |ui| {
             Frame::NONE
-                .fill(theme::MENU)
-                .stroke(Stroke::new(1.0, theme::MENU_LINE))
+                .fill(theme::c().menu)
+                .stroke(Stroke::new(1.0, theme::c().menu_line))
                 .corner_radius(8.0)
-                .shadow(Shadow { offset: [0, 8], blur: 20, spread: 0, color: Color32::from_black_alpha(110) })
+                .shadow(Shadow { offset: [0, 8], blur: 20, spread: 0, color: Color32::from_black_alpha(if theme::is_light() { 45 } else { 110 }) })
                 .show(ui, |ui| {
                     // 邊框佔 1 點，內容要縮回來才會剛好等於 rect
                     let inner = rect.size() - Vec2::splat(2.0);
@@ -632,9 +710,9 @@ fn icon_row(ui: &mut Ui, icons: &[Item], run: &mut Option<Vec<Action>>) {
         let resp = ui.interact(r, ui.scope_id().with(("icon", k)), Sense::CLICK);
         if it.enabled && resp.hovered() {
             let c = if resp.is_pointer_button_down_on() { 10 } else { 18 };
-            ui.painter().rect_filled(r, 4.0, Color32::from_white_alpha(c));
+            ui.painter().rect_filled(r, 4.0, theme::overlay(c));
         }
-        let color = if it.enabled { theme::TEXT } else { theme::TEXT_DISABLED };
+        let color = if it.enabled { theme::c().text } else { theme::c().text_disabled };
         ui.painter().text(r.center(), Align2::CENTER_CENTER, it.icon, theme::glyph(16.0), color);
         if it.enabled
             && resp.clicked()
@@ -645,25 +723,25 @@ fn icon_row(ui: &mut Ui, icons: &[Item], run: &mut Option<Vec<Action>>) {
         let tip = if it.hint.is_empty() { it.label.clone() } else { format!("{} ({})", it.label, it.hint) };
         resp.on_hover_text(tip);
     }
-    ui.painter().hline(rect.x_range(), rect.max.y - 4.5, Stroke::new(1.0, theme::MENU_LINE));
+    ui.painter().hline(rect.x_range(), rect.max.y - 4.5, Stroke::new(1.0, theme::c().menu_line));
 }
 
 /// 回傳 (範圍, 游標在上面, 被點擊)
 fn item(ui: &mut Ui, it: &Item, hot: bool) -> (Rect, bool, bool) {
     let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), it.height()), Sense::CLICK);
     if matches!(it.kind, Kind::Sep) {
-        ui.painter().hline(rect.x_range(), rect.center().y, Stroke::new(1.0, theme::MENU_LINE));
+        ui.painter().hline(rect.x_range(), rect.center().y, Stroke::new(1.0, theme::c().menu_line));
         return (rect, resp.hovered(), false);
     }
     let r = rect.shrink2(vec2(PAD, 1.0));
     if hot && it.enabled {
         let c = if resp.is_pointer_button_down_on() { 10 } else { 18 };
-        ui.painter().rect_filled(r, 4.0, Color32::from_white_alpha(c));
+        ui.painter().rect_filled(r, 4.0, theme::overlay(c));
     }
     let (color, dim) =
-        if it.enabled { (theme::TEXT, theme::TEXT_DIM) } else { (theme::TEXT_DISABLED, theme::TEXT_DISABLED) };
+        if it.enabled { (theme::c().text, theme::c().text_dim) } else { (theme::c().text_disabled, theme::c().text_disabled) };
     let y = r.center().y;
-    ui.painter().text(pos2(r.min.x + 18.0, y), Align2::CENTER_CENTER, it.icon, theme::glyph(14.0), color);
+    ui.painter().text(pos2(r.min.x + 18.0, y), Align2::CENTER_CENTER, it.icon, theme::glyph(14.0), it.tint.unwrap_or(color));
     let mut right = r.max.x - 10.0;
     if matches!(it.kind, Kind::Sub(_)) {
         ui.painter().text(pos2(right, y), Align2::RIGHT_CENTER, g::CHEVRON_RIGHT, theme::glyph(10.0), dim);

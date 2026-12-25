@@ -13,7 +13,7 @@ use std::sync::{Arc, LazyLock, Mutex};
 use std::time::{Duration, Instant, SystemTime};
 
 use eframe::egui::{
-    self, Align2, Color32, Context, FontId, Frame, Id, Margin, Panel, Rect, ScrollArea, Sense, Ui, Vec2, pos2, vec2,
+    self, Align2, Context, FontId, Frame, Id, Margin, Panel, Rect, ScrollArea, Sense, Ui, Vec2, pos2, vec2,
 };
 use windows::Win32::Globalization::{CP_ACP, MB_ERR_INVALID_CHARS, MULTI_BYTE_TO_WIDE_CHAR_FLAGS, MultiByteToWideChar};
 use windows::Win32::Storage::FileSystem::{FILE_ATTRIBUTE_NORMAL, FILE_FLAGS_AND_ATTRIBUTES};
@@ -25,6 +25,7 @@ use super::{paint_icon, text_clipped};
 use crate::backend::icons::IconCache;
 use crate::backend::listing::{format_date, format_size};
 use crate::backend::places::{self, Places};
+use crate::backend::zipfs;
 use crate::model::*;
 use crate::theme::{self, g};
 
@@ -42,12 +43,12 @@ pub fn show(ui: &mut Ui, st: &mut AppState, out: &mut Vec<Action>) {
 
     // 分隔線顏色取自 visuals；畫完要還原，以免影響後面的面板
     let old = ui.visuals().widgets.noninteractive.bg_stroke;
-    ui.visuals_mut().widgets.noninteractive.bg_stroke = egui::Stroke::new(1.0, theme::LINE_SOFT);
+    ui.visuals_mut().widgets.noninteractive.bg_stroke = egui::Stroke::new(1.0, theme::c().line_soft);
     let r = Panel::right("details")
         .default_size(width)
         .size_range(180.0..=max)
         .resizable(true)
-        .frame(Frame::NONE.fill(theme::BG))
+        .frame(Frame::NONE.fill(theme::c().bg))
         .show(ui, |ui| {
             ui.visuals_mut().widgets.noninteractive.bg_stroke = old;
             style_scrollbar(ui);
@@ -205,12 +206,12 @@ fn header(ui: &mut Ui, title: &str, out: &mut Vec<Action>) {
     let w = ui.available_width();
     ui.horizontal(|ui| {
         let (r, _) = ui.allocate_exact_size(vec2(w - 32.0, 28.0), Sense::hover());
-        text_clipped(ui, r, Align2::LEFT_CENTER, title, theme::bold(12.0), theme::TEXT);
+        text_clipped(ui, r, Align2::LEFT_CENTER, title, theme::bold(12.0), theme::c().text);
         let (r, resp) = ui.allocate_exact_size(Vec2::splat(28.0), Sense::click());
         if resp.hovered() {
-            ui.painter().rect_filled(r, 4.0, theme::HOVER);
+            ui.painter().rect_filled(r, 4.0, theme::c().hover);
         }
-        ui.painter().text(r.center(), Align2::CENTER_CENTER, g::CLOSE, theme::glyph(10.0), theme::TEXT);
+        ui.painter().text(r.center(), Align2::CENTER_CENTER, g::CLOSE, theme::glyph(10.0), theme::c().text);
         if resp.on_hover_text("關閉詳細資料窗格 (Alt+P)").clicked() {
             out.push(Action::ToggleDetailsPane);
         }
@@ -236,6 +237,7 @@ fn no_selection(ui: &mut Ui, st: &mut AppState, out: &mut Vec<Action>) {
         Location::ThisPc => g::THIS_PC,
         Location::Network => g::NETWORK,
         Location::Path(_) => g::FOLDER,
+        Location::Zip { .. } => g::ZIP,
     };
     let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), 136.0), Sense::hover());
     let tex = st.icons.get(&loc.icon(), (96.0 * ppp).round() as u32);
@@ -268,7 +270,7 @@ fn single(ui: &mut Ui, st: &mut AppState, e: &Entry, out: &mut Vec<Action>) {
     title_text(ui, &name);
     dim_text(ui, &e.type_name);
     ui.add_space(12.0);
-    buttons(ui, 1, || vec![e.path.clone()], out);
+    buttons(ui, 1, zipfs::inside(&e.path).is_some(), || vec![e.path.clone()], out);
 
     ui.add_space(16.0);
     section(ui, "詳細資料");
@@ -334,7 +336,8 @@ fn multiple(ui: &mut Ui, st: &mut AppState, sum: &Summary, out: &mut Vec<Action>
     title_text(ui, &format!("已選取 {} 個項目", sum.count));
     ui.add_space(12.0);
     let st = &*st;
-    buttons(ui, sum.count, || st.tab().selected_paths(), out);
+    let in_zip = matches!(st.tab().location, Location::Zip { .. });
+    buttons(ui, sum.count, in_zip, || st.tab().selected_paths(), out);
 
     ui.add_space(16.0);
     section(ui, "詳細資料");
@@ -357,11 +360,11 @@ fn multiple(ui: &mut Ui, st: &mut AppState, sum: &Summary, out: &mut Vec<Action>
 }
 
 fn title_text(ui: &mut Ui, s: &str) {
-    ui.add(egui::Label::new(egui::RichText::new(s).font(theme::bold(14.0)).color(theme::TEXT)).wrap());
+    ui.add(egui::Label::new(egui::RichText::new(s).font(theme::bold(14.0)).color(theme::c().text)).wrap());
 }
 
 fn dim_text(ui: &mut Ui, s: &str) {
-    ui.add(egui::Label::new(egui::RichText::new(s).font(theme::body()).color(theme::TEXT_DIM)).wrap());
+    ui.add(egui::Label::new(egui::RichText::new(s).font(theme::body()).color(theme::c().text_dim)).wrap());
 }
 
 fn section(ui: &mut Ui, s: &str) {
@@ -374,14 +377,14 @@ fn property(ui: &mut Ui, label: &str, value: &str) {
     let w = ui.available_width();
     let galley = {
         let mut job =
-            egui::text::LayoutJob::simple(value.to_owned(), theme::body(), theme::TEXT, (w - LABEL_W).max(40.0));
+            egui::text::LayoutJob::simple(value.to_owned(), theme::body(), theme::c().text, (w - LABEL_W).max(40.0));
         // 路徑沒有空白可斷行
         job.wrap.break_anywhere = true;
         ui.painter().layout_job(job)
     };
     let (r, _) = ui.allocate_exact_size(vec2(w, galley.size().y.max(16.0) + 6.0), Sense::hover());
-    ui.painter().text(pos2(r.left(), r.top() + 3.0), Align2::LEFT_TOP, label, theme::body(), theme::TEXT_DIM);
-    ui.painter().galley(pos2(r.left() + LABEL_W, r.top() + 3.0), galley, theme::TEXT);
+    ui.painter().text(pos2(r.left(), r.top() + 3.0), Align2::LEFT_TOP, label, theme::body(), theme::c().text_dim);
+    ui.painter().galley(pos2(r.left() + LABEL_W, r.top() + 3.0), galley, theme::c().text);
 }
 
 fn fallback_glyph(e: &Entry) -> &'static str {
@@ -411,25 +414,25 @@ fn big_preview(ui: &mut Ui, icons: &mut IconCache, e: &Entry) {
 const MAX_OPEN: usize = 15;
 
 /// `paths` 只在按下時才呼叫，選取數萬筆時不必每個 frame 都收集。
-fn buttons(ui: &mut Ui, count: usize, paths: impl Fn() -> Vec<PathBuf>, out: &mut Vec<Action>) {
+fn buttons(ui: &mut Ui, count: usize, in_zip: bool, paths: impl Fn() -> Vec<PathBuf>, out: &mut Vec<Action>) {
     let w = ui.available_width();
     let bw = ((w - 12.0) / 4.0).floor();
     ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing.x = 4.0;
         for (glyph, label, enabled) in [
             (g::OPEN, "開啟", count <= MAX_OPEN),
-            (g::SHARE, "分享", true),
+            (g::SHARE, "分享", !in_zip),
             (g::LINK, "複製路徑", true),
-            (g::PROPERTIES, "內容", true),
+            (g::PROPERTIES, "內容", !in_zip),
         ] {
             let sense = if enabled { Sense::click() } else { Sense::hover() };
             let (r, resp) = ui.allocate_exact_size(vec2(bw, 52.0), sense);
             let fill = match (enabled && resp.hovered(), resp.is_pointer_button_down_on()) {
-                (true, true) => theme::PRESSED,
-                (true, false) => Color32::from_rgb(0x33, 0x33, 0x33),
-                _ => theme::PILL,
+                (true, true) => theme::c().pressed,
+                (true, false) => theme::c().pill_hover,
+                _ => theme::c().pill,
             };
-            let color = if enabled { theme::TEXT } else { theme::TEXT_DISABLED };
+            let color = if enabled { theme::c().text } else { theme::c().text_disabled };
             ui.painter().rect_filled(r, 4.0, fill);
             ui.painter().text(
                 pos2(r.center().x, r.top() + 18.0),
@@ -453,12 +456,12 @@ fn buttons(ui: &mut Ui, count: usize, paths: impl Fn() -> Vec<PathBuf>, out: &mu
 }
 
 fn text_preview(ui: &mut Ui, text: &str) {
-    let galley = ui.painter().layout_no_wrap(text.to_owned(), FontId::monospace(11.0), theme::TEXT_DIM);
+    let galley = ui.painter().layout_no_wrap(text.to_owned(), FontId::monospace(11.0), theme::c().text_dim);
     let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), galley.size().y + 16.0), Sense::hover());
-    ui.painter().rect_filled(r, 4.0, Color32::from_rgb(0x1f, 0x1f, 0x1f));
+    ui.painter().rect_filled(r, 4.0, if theme::is_light() { theme::c().hover } else { theme::c().edit });
     // 長行直接裁掉，不換行以保留程式碼的縮排樣貌
     let inner = r.shrink(8.0);
-    ui.painter().with_clip_rect(inner.intersect(ui.clip_rect())).galley(inner.min, galley, theme::TEXT_DIM);
+    ui.painter().with_clip_rect(inner.intersect(ui.clip_rect())).galley(inner.min, galley, theme::c().text_dim);
 }
 
 // ───────────── 背景讀取 ─────────────
@@ -588,6 +591,9 @@ pub(super) fn stat(ctx: &Context, p: &Path) -> Probe<FileStat> {
 }
 
 fn probe_content(ctx: &Context, e: &Entry) -> Option<Arc<Content>> {
+    if zipfs::inside(&e.path).is_some() {
+        return None;
+    }
     let want = wanted(e)?;
     let key: ContentKey = (e.path.clone(), e.modified, e.size);
     let mut c = lock(&PROBER.cache);
@@ -615,7 +621,7 @@ fn wanted(e: &Entry) -> Option<Want> {
     }
 }
 
-fn is_text_ext(ext: &str, name: &str) -> bool {
+pub(super) fn is_text_ext(ext: &str, name: &str) -> bool {
     const EXTS: &[&str] = &[
         "txt", "md", "markdown", "rst", "log", "rs", "py", "pyw", "js", "mjs", "cjs", "jsx", "ts", "tsx", "json",
         "jsonc", "jsonl", "toml", "yaml", "yml", "ini", "cfg", "conf", "env", "xml", "html", "htm", "css", "scss",
@@ -641,7 +647,7 @@ fn read_stat(p: &Path) -> Option<FileStat> {
 }
 
 /// 登錄的類型說明（「PNG 檔案」）。只依副檔名查詢，不會碰到檔案本身。
-fn type_name(p: &Path) -> String {
+pub(super) fn type_name(p: &Path) -> String {
     let ext = p.extension().map(|e| e.to_string_lossy().into_owned()).unwrap_or_default();
     let probe: Vec<u16> = Path::new(&format!("x.{ext}")).as_os_str().encode_wide().chain([0]).collect();
     let mut info = SHFILEINFOW::default();
@@ -664,7 +670,7 @@ fn type_name(p: &Path) -> String {
 }
 
 /// 讀取內容會讓雲端檔案開始下載的屬性：OFFLINE、RECALL_ON_OPEN、RECALL_ON_DATA_ACCESS
-fn is_cloud_only(attributes: u32) -> bool {
+pub(super) fn is_cloud_only(attributes: u32) -> bool {
     attributes & (0x1000 | 0x4_0000 | 0x40_0000) != 0
 }
 
@@ -774,7 +780,7 @@ fn jpeg_dims(r: &mut (impl Read + Seek)) -> Option<(u32, u32)> {
 // ───────────── 文字解碼 ─────────────
 
 /// 依序嘗試 BOM、UTF-8、無 BOM 的 UTF-16、Big5、系統字碼頁。`cut` = 檔案只讀了前段，結尾可能斷在字元中間。
-fn decode_text(b: &[u8], cut: bool) -> Option<String> {
+pub(super) fn decode_text(b: &[u8], cut: bool) -> Option<String> {
     if let Some(r) = b.strip_prefix(&[0xef, 0xbb, 0xbf]) {
         return Some(String::from_utf8_lossy(r).into_owned());
     }

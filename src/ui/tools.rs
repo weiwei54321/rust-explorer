@@ -1,0 +1,1761 @@
+//! 插件開的視窗：命令面板、批次重新命名、空間分析、尋找重複檔案、檔案雜湊值。
+//!
+//! 開啟時先把需要的資料抄一份，之後每個 frame 只畫圖；會碰磁碟的都交給 `scan::Task`。
+
+use std::collections::{HashMap, HashSet};
+use std::os::windows::fs::MetadataExt;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Duration;
+
+use eframe::egui::{
+    self, Align2, Color32, Context, CornerRadius, Event, Frame, Id, ImeEvent, Key, Margin, Modal, Modifiers, Rect,
+    Response, ScrollArea, Sense, Stroke, StrokeKind, TextEdit, Ui, UiBuilder, Vec2, pos2, vec2,
+};
+
+use super::text_clipped;
+use crate::backend::hash::{self, Algorithm};
+use crate::backend::listing::format_size;
+use crate::backend::scan::{self, Node, Same, Seen, Task};
+use crate::backend::{ops, places, zipfs};
+use crate::model::*;
+use crate::plugins::{Plugin, Tool};
+use crate::tags;
+use crate::theme::{self, g};
+
+pub struct OpenTool {
+    tool: Tool,
+    state: State,
+}
+
+enum State {
+    /// 沒有東西可以處理，說明原因
+    Nothing(&'static str),
+    Palette(Palette),
+    Rename(Rename),
+    Disk(Disk),
+    Same(Duplicates),
+    Hash(Checksum),
+}
+
+const REMOTE: &str = "網路位置和壓縮檔裡面不支援這項功能。";
+
+impl OpenTool {
+    pub fn new(tool: Tool, ctx: &Context, st: &AppState) -> Self {
+        let state = match tool {
+            Tool::Palette => State::Palette(Palette::new(st)),
+            Tool::BatchRename => Rename::new(st),
+            Tool::DiskMap => match folder_target(st) {
+                None => State::Nothing("請先打開或選取一個資料夾。"),
+                Some(p) if !scan::allowed(&p) => State::Nothing(REMOTE),
+                Some(p) => State::Disk(Disk::new(ctx, p)),
+            },
+            Tool::Duplicates => match st.tab().location.path() {
+                None => State::Nothing("請先打開要尋找的資料夾。"),
+                Some(p) if !scan::allowed(p) => State::Nothing(REMOTE),
+                Some(p) => State::Same(Duplicates::new(ctx, p.to_path_buf())),
+            },
+            Tool::Checksum => match file_target(st) {
+                None => State::Nothing("請先選取一個檔案。"),
+                Some(p) if zipfs::inside(&p).is_some() => State::Nothing("請先把檔案從壓縮檔解壓縮出來。"),
+                Some(p) => State::Hash(Checksum::new(ctx, p)),
+            },
+        };
+        OpenTool { tool, state }
+    }
+}
+
+pub fn show(ctx: &Context, st: &mut AppState, out: &mut Vec<Action>) {
+    let Some(mut t) = st.tool.take() else { return };
+    match &mut t.state {
+        State::Palette(p) => p.show(ctx, out),
+        State::Nothing(m) => {
+            card(ctx, t.tool, vec2(380.0, 0.0), out, |ui, _| {
+                ui.add_space(4.0);
+                ui.label(egui::RichText::new(*m).color(theme::c().text_dim));
+                ui.add_space(8.0);
+            });
+        }
+        State::Rename(r) => card(ctx, t.tool, vec2(720.0, 600.0), out, |ui, out| r.show(ui, out)),
+        State::Disk(d) => card(ctx, t.tool, vec2(1040.0, 720.0), out, |ui, out| d.show(ui, out)),
+        State::Same(d) => card(ctx, t.tool, vec2(780.0, 640.0), out, |ui, out| d.show(ui, out)),
+        State::Hash(h) => card(ctx, t.tool, vec2(620.0, 0.0), out, |ui, out| h.show(ui, out)),
+    }
+    st.tool = Some(t);
+}
+
+// ───────────── 要處理的對象 ─────────────
+
+fn known_folder(st: &AppState, p: &Path) -> bool {
+    st.tab().entries.iter().any(|e| e.is_dir() && e.path == p)
+        || st.places.quick.iter().any(|q| q.path == p)
+        || st.places.drives.iter().any(|d| d.path == p)
+}
+
+/// 單獨選取的資料夾，否則是目前所在的資料夾。
+fn folder_target(st: &AppState) -> Option<PathBuf> {
+    match st.tab().selected_paths().as_slice() {
+        [p] if known_folder(st, p) => Some(p.clone()),
+        _ => st.tab().location.path().map(Path::to_path_buf),
+    }
+}
+
+fn file_target(st: &AppState) -> Option<PathBuf> {
+    match st.tab().selected_paths().as_slice() {
+        [p] if !known_folder(st, p) => Some(p.clone()),
+        _ => None,
+    }
+}
+
+// ───────────── 共用元件 ─────────────
+
+fn frame(ctx: &Context) -> Frame {
+    Frame::popup(&ctx.global_style()).fill(theme::c().menu).corner_radius(CornerRadius::same(8)).inner_margin(Margin::same(18))
+}
+
+/// 置中的視窗。`size.y` 為 0 時高度隨內容。
+fn card(ctx: &Context, tool: Tool, size: Vec2, out: &mut Vec<Action>, content: impl FnOnce(&mut Ui, &mut Vec<Action>)) {
+    let room = ctx.content_rect().size() - Vec2::splat(76.0);
+    let (w, h) = (size.x.min(room.x), size.y.min(room.y));
+    let mut close = false;
+    let r = Modal::new(Id::unique("tool_window")).frame(frame(ctx)).show(ctx, |ui| {
+        ui.set_width(w);
+        if h > 0.0 {
+            ui.set_height(h);
+        }
+        ui.spacing_mut().item_spacing = vec2(8.0, 6.0);
+        let (r, _) = ui.allocate_exact_size(vec2(w, 30.0), Sense::hover());
+        let p = tool.plugin();
+        let c = theme::c();
+        ui.painter().text(pos2(r.left() + 9.0, r.center().y), Align2::CENTER_CENTER, p.glyph(), theme::glyph(16.0), c.accent);
+        ui.painter().text(pos2(r.left() + 28.0, r.center().y), Align2::LEFT_CENTER, p.name(), theme::bold(14.0), c.text);
+        let x = Rect::from_center_size(pos2(r.right() - 13.0, r.center().y), Vec2::splat(28.0));
+        close = icon_button(ui, x, "tool_close", g::CLOSE, 10.0, true).on_hover_text("關閉 (Esc)").clicked();
+        ui.add_space(6.0);
+        content(ui, out);
+    });
+    if r.should_close() || close {
+        out.push(Action::CloseTool);
+    }
+}
+
+fn icon_button(ui: &Ui, r: Rect, id: &str, glyph: &str, size: f32, on: bool) -> Response {
+    let resp = ui.interact(r, Id::unique("tool_icon").with(id), if on { Sense::click() } else { Sense::hover() });
+    if on && resp.hovered() {
+        ui.painter().rect_filled(r, 4.0, theme::overlay(if resp.is_pointer_button_down_on() { 10 } else { 18 }));
+    }
+    let color = if on { theme::c().text } else { theme::c().text_disabled };
+    ui.painter().text(r.center(), Align2::CENTER_CENTER, glyph, theme::glyph(size), color);
+    resp
+}
+
+fn text_width(ui: &Ui, s: &str) -> f32 {
+    ui.painter().layout_no_wrap(s.to_owned(), theme::body(), Color32::WHITE).size().x
+}
+
+fn button(ui: &mut Ui, label: &str, primary: bool, on: bool) -> bool {
+    let w = text_width(ui, label) + 28.0;
+    let (r, resp) = ui.allocate_exact_size(vec2(w, 32.0), if on { Sense::click() } else { Sense::hover() });
+    let c = theme::c();
+    let hot = on && resp.hovered();
+    let fill = match (primary && on, hot) {
+        (true, false) => c.accent,
+        (true, true) => c.accent.gamma_multiply(0.85),
+        (false, true) => c.pill_hover,
+        (false, false) => c.pill,
+    };
+    ui.painter().rect_filled(r, 4.0, fill);
+    if !(primary && on) {
+        ui.painter().rect_stroke(r, 4.0, Stroke::new(1.0, c.menu_line), StrokeKind::Inside);
+    }
+    let text = if !on { c.text_disabled } else if primary { c.on_accent } else { c.text };
+    ui.painter().text(r.center(), Align2::CENTER_CENTER, label, theme::body(), text);
+    resp.clicked()
+}
+
+/// 有底色的單行輸入框。
+fn field(ui: &mut Ui, id: &str, text: &mut String, w: f32, h: f32, hint: &str) -> Response {
+    let (r, _) = ui.allocate_exact_size(vec2(w, h), Sense::hover());
+    let id = Id::unique("tool_field").with(id);
+    let c = theme::c();
+    ui.painter().rect_filled(r, 4.0, c.edit);
+    let line = if ui.memory(|m| m.has_focus(id)) { c.accent } else { c.menu_line };
+    ui.painter().rect_stroke(r, 4.0, Stroke::new(1.0, line), StrokeKind::Inside);
+    let edit = TextEdit::singleline(text)
+        .id(id)
+        .frame(Frame::NONE)
+        .margin(Margin::ZERO)
+        .hint_text(hint)
+        .text_color(c.text)
+        .align(Align2::LEFT_CENTER)
+        .desired_width(f32::INFINITY);
+    ui.put(r.shrink2(vec2(10.0, 2.0)), edit)
+}
+
+fn paint_check(ui: &Ui, r: Rect, on: bool, hot: bool) {
+    let c = theme::c();
+    if on {
+        ui.painter().rect_filled(r, 3.0, c.accent);
+        ui.painter().text(r.center(), Align2::CENTER_CENTER, g::CHECK, theme::glyph(10.0), c.on_accent);
+    } else {
+        let line = if hot { c.text } else { c.text_dim };
+        ui.painter().rect_stroke(r, 3.0, Stroke::new(1.0, line), StrokeKind::Inside);
+    }
+}
+
+fn check(ui: &mut Ui, on: &mut bool, label: &str) {
+    let w = text_width(ui, label) + 26.0;
+    let (r, resp) = ui.allocate_exact_size(vec2(w, 30.0), Sense::click());
+    if resp.clicked() {
+        *on = !*on;
+    }
+    let b = Rect::from_center_size(pos2(r.left() + 8.0, r.center().y), Vec2::splat(16.0));
+    paint_check(ui, b, *on, resp.hovered());
+    ui.painter().text(pos2(r.left() + 24.0, r.center().y), Align2::LEFT_CENTER, label, theme::body(), theme::c().text);
+}
+
+fn dim(ui: &mut Ui, s: &str) {
+    ui.label(egui::RichText::new(s).color(theme::c().text_dim));
+}
+
+/// 掃描中的說明；數字會一直變，所以要持續重畫。
+fn working(ui: &mut Ui, what: &str, detail: &str) {
+    ui.add_space(24.0);
+    ui.vertical_centered(|ui| {
+        ui.add(egui::Spinner::new().size(28.0).color(theme::c().accent));
+        ui.add_space(10.0);
+        ui.label(what);
+        dim(ui, detail);
+    });
+    ui.ctx().request_repaint_after(Duration::from_millis(100));
+}
+
+fn thousands(n: u64) -> String {
+    let s = n.to_string();
+    let mut r = String::new();
+    for (i, c) in s.chars().enumerate() {
+        if i > 0 && (s.len() - i) % 3 == 0 {
+            r.push(',');
+        }
+        r.push(c);
+    }
+    r
+}
+
+/// 整列可點的清單列；回傳 (範圍, 回應)。
+fn row(ui: &mut Ui, h: f32, active: bool) -> (Rect, Response) {
+    let (r, resp) = ui.allocate_exact_size(vec2(ui.available_width(), h), Sense::click());
+    if active || resp.hovered() {
+        ui.painter().rect_filled(r, 4.0, theme::overlay(if active { 24 } else { 12 }));
+    }
+    (r, resp)
+}
+
+// ───────────── 命令面板 ─────────────
+
+struct Command {
+    glyph: &'static str,
+    /// 有標籤顏色的項目畫圓點
+    dot: Option<Color32>,
+    label: String,
+    /// 右側的快速鍵或位置
+    detail: String,
+    action: Action,
+}
+
+struct Palette {
+    query: String,
+    all: Vec<Command>,
+    /// 目前符合的項目：(`all` 的索引)
+    hits: Vec<usize>,
+    /// 輸入的是路徑
+    go: bool,
+    at: usize,
+    offset: f32,
+    composing: bool,
+    fresh: bool,
+}
+
+const PALETTE_ROW: f32 = 36.0;
+const PALETTE_ROWS: usize = 11;
+
+impl Palette {
+    fn new(st: &AppState) -> Self {
+        let all = commands(st);
+        let hits = (0..all.len()).collect();
+        Palette { query: String::new(), all, hits, go: false, at: 0, offset: 0.0, composing: false, fresh: true }
+    }
+
+    fn len(&self) -> usize {
+        self.hits.len() + usize::from(self.go)
+    }
+
+    fn search(&mut self) {
+        let q = self.query.trim();
+        self.go = looks_like_path(q);
+        self.at = 0;
+        self.offset = 0.0;
+        if q.is_empty() {
+            self.hits = (0..self.all.len()).collect();
+            return;
+        }
+        let mut v: Vec<(i32, usize)> = self
+            .all
+            .iter()
+            .enumerate()
+            .filter_map(|(i, e)| {
+                // 名稱符合的排在只有路徑符合的前面
+                let s = score(q, &e.label).or_else(|| score(q, &format!("{} {}", e.label, e.detail)).map(|s| s - 40))?;
+                Some((s, i))
+            })
+            .collect();
+        v.sort_by_key(|&(s, i)| (std::cmp::Reverse(s), i));
+        self.hits = v.into_iter().map(|(_, i)| i).collect();
+    }
+
+    fn action(&self, i: usize) -> Option<Action> {
+        match (self.go, i) {
+            (true, 0) => Some(Action::NavigateText(self.query.trim().trim_matches('"').to_owned())),
+            _ => self.hits.get(i - usize::from(self.go)).map(|&k| self.all[k].action.clone()),
+        }
+    }
+
+    fn show(&mut self, ctx: &Context, out: &mut Vec<Action>) {
+        // 輸入法選字時的方向鍵和 Enter 不是給清單的
+        ctx.input(|i| {
+            for e in &i.events {
+                match e {
+                    Event::Ime(ImeEvent::Preedit { text, .. }) => self.composing = !text.is_empty(),
+                    Event::Ime(ImeEvent::Commit(_)) => self.composing = false,
+                    _ => {}
+                }
+            }
+        });
+        let screen = ctx.content_rect();
+        let rows = ((screen.height() - 190.0) / PALETTE_ROW).floor().clamp(3.0, PALETTE_ROWS as f32);
+        let mut run = None;
+        let n = self.len();
+        if !self.composing {
+            let hit = |k| ctx.input_mut(|i| i.consume_key(Modifiers::NONE, k));
+            let page = rows as usize - 1;
+            let last = n.saturating_sub(1);
+            let old = self.at;
+            if hit(Key::ArrowDown) {
+                self.at = if self.at >= last { 0 } else { self.at + 1 };
+            }
+            if hit(Key::ArrowUp) {
+                self.at = if self.at == 0 { last } else { self.at - 1 };
+            }
+            if hit(Key::PageDown) {
+                self.at = (self.at + page).min(last);
+            }
+            if hit(Key::PageUp) {
+                self.at = self.at.saturating_sub(page);
+            }
+            if self.at != old {
+                let y = self.at as f32 * PALETTE_ROW;
+                self.offset = self.offset.clamp((y - page as f32 * PALETTE_ROW).max(0.0), y);
+            }
+            if hit(Key::Enter) {
+                run = self.action(self.at);
+            }
+        }
+
+        let w = 560.0_f32.min(screen.width() - 60.0);
+        let id = Id::unique("tool_palette");
+        let area = Modal::default_area(id).anchor(Align2::CENTER_TOP, vec2(0.0, 64.0));
+        let r = Modal::new(id).area(area).frame(frame(ctx).inner_margin(Margin::same(16))).show(ctx, |ui| {
+            ui.set_width(w);
+            // 沒有指定時，egui 最多只給 400 高
+            ui.set_max_height(rows * PALETTE_ROW + 60.0);
+            ui.spacing_mut().item_spacing.y = 0.0;
+            let resp = field(ui, "palette", &mut self.query, w, 38.0, "輸入指令、資料夾或路徑");
+            if std::mem::take(&mut self.fresh) {
+                resp.request_focus();
+            }
+            if resp.changed() {
+                self.search();
+            }
+            ui.add_space(10.0);
+            let n = self.len();
+            if n == 0 {
+                dim(ui, "沒有符合的項目。");
+                ui.add_space(6.0);
+                return;
+            }
+            let area = ScrollArea::vertical()
+                .id_salt("palette_list")
+                .max_height(rows * PALETTE_ROW)
+                .auto_shrink([false, true])
+                .vertical_scroll_offset(self.offset)
+                .show_rows(ui, PALETTE_ROW, n, |ui, range| {
+                    for i in range {
+                        if self.row(ui, i).clicked() {
+                            run = self.action(i);
+                        }
+                    }
+                });
+            // 使用者自己捲動時記下新的位置
+            self.offset = area.state.clamped_offset().y;
+        });
+        if r.should_close() {
+            out.push(Action::CloseTool);
+        } else if let Some(a) = run {
+            out.push(Action::CloseTool);
+            out.push(a);
+        }
+    }
+
+    fn row(&self, ui: &mut Ui, i: usize) -> Response {
+        let (r, resp) = row(ui, PALETTE_ROW, i == self.at);
+        let c = theme::c();
+        let cy = r.center().y;
+        let icon = pos2(r.left() + 18.0, cy);
+        let (glyph, dot, label, detail) = match (self.go, i) {
+            (true, 0) => (g::FOLDER_OPEN, None, format!("前往 {}", self.query.trim()), ""),
+            _ => {
+                let e = &self.all[self.hits[i - usize::from(self.go)]];
+                (e.glyph, e.dot, e.label.clone(), e.detail.as_str())
+            }
+        };
+        match dot {
+            Some(d) => _ = ui.painter().circle_filled(icon, 5.0, d),
+            None => _ = ui.painter().text(icon, Align2::CENTER_CENTER, glyph, theme::glyph(15.0), c.text),
+        }
+        let right = r.right() - 12.0;
+        let left = r.left() + 38.0;
+        let split = (r.width() * 0.45).min(text_width(ui, detail) + 2.0);
+        let d = Rect::from_min_max(pos2(right - split, r.top()), pos2(right, r.bottom()));
+        text_clipped(ui, d, Align2::RIGHT_CENTER, detail, theme::small(), c.text_dim);
+        let l = Rect::from_min_max(pos2(left, r.top()), pos2(d.left() - 12.0, r.bottom()));
+        text_clipped(ui, l, Align2::LEFT_CENTER, &label, theme::body(), c.text);
+        resp
+    }
+}
+
+fn commands(st: &AppState) -> Vec<Command> {
+    let t = st.tab();
+    let on = |p| st.settings.plugins.on(p);
+    let sel = t.selected_paths();
+    let some = !sel.is_empty();
+    let zip = matches!(t.location, Location::Zip { .. });
+    let here = t.location.path().map(Path::to_path_buf);
+    let real = here.is_some() && t.search_active.is_none();
+    let page = t.search_active.is_none() && matches!(t.location, Location::Home | Location::ThisPc);
+    let files = some && !zip;
+    let mut v: Vec<Command> = vec![];
+    let mut cmd = |ok: bool, glyph: &'static str, label: &str, keys: &str, action: Action| {
+        if ok {
+            v.push(Command { glyph, dot: None, label: label.into(), detail: keys.into(), action });
+        }
+    };
+
+    cmd(some, g::OPEN, "開啟", "Enter", Action::Open(sel.clone()));
+    cmd(some && on(Plugin::QuickLook), g::EYE, "快速預覽", "空白鍵", Action::TogglePreview);
+    cmd(some, g::COPY, "複製", "Ctrl+C", Action::Copy);
+    cmd(files && !page, g::CUT, "剪下", "Ctrl+X", Action::Cut);
+    cmd(real && st.can_paste, g::PASTE, "貼上", "Ctrl+V", Action::Paste);
+    cmd(files && !page, g::RENAME, "重新命名", "F2", Action::StartRename);
+    cmd(files && !page, g::DELETE, "刪除", "Delete", Action::Delete { permanent: false });
+    cmd(files && !page, g::ZIP, "壓縮成 ZIP 檔案", "", Action::Compress);
+    if let Location::Zip { file, .. } = &t.location {
+        cmd(true, g::FOLDER_OPEN, "全部解壓縮", "", Action::Extract(file.clone()));
+    }
+    cmd(some, g::LINK, "複製路徑", "Ctrl+Shift+C", Action::CopyPathText);
+    cmd(files, g::PROPERTIES, "內容", "Alt+Enter", Action::Properties(sel.clone()));
+    cmd(real, g::NEW_FOLDER, "新增資料夾", "Ctrl+Shift+N", Action::NewFolder);
+    cmd(real, g::FILE, "新增文字文件", "", Action::NewTextFile);
+    if let Some(d) = &here {
+        cmd(true, g::TERMINAL, "在終端機中開啟", "", Action::OpenTerminal(d.clone()));
+    }
+    cmd(st.ops.can_undo(), g::UNDO, "復原", "Ctrl+Z", Action::Undo);
+    cmd(st.ops.can_redo(), g::REDO, "重做", "Ctrl+Y", Action::Redo);
+    cmd(!page, g::SELECT_ALL, "全選", "Ctrl+A", Action::SelectAll);
+    cmd(some, g::SELECT_ALL, "全部不選", "Esc", Action::SelectNone);
+    cmd(!page, g::SELECT_ALL, "反向選擇", "", Action::InvertSelection);
+
+    for p in Plugin::ALL {
+        if let Some(tool) = p.tool().filter(|&t| t != Tool::Palette && on(p)) {
+            cmd(true, p.glyph(), p.name(), "插件", Action::OpenTool(tool));
+        }
+    }
+    if on(Plugin::Shelf) {
+        cmd(files, g::SHELF, "加入暫存籃", "", Action::ShelfAdd(sel.clone()));
+        let full = !st.shelf.is_empty();
+        cmd(full && real, g::SHELF, "把暫存籃的項目複製到這裡", "", Action::ShelfPut { copy: true });
+        cmd(full && real, g::SHELF, "把暫存籃的項目移動到這裡", "", Action::ShelfPut { copy: false });
+        cmd(full, g::SHELF, "清空暫存籃", "", Action::ShelfClear);
+    }
+
+    cmd(true, g::ADD, "新增分頁", "Ctrl+T", Action::NewTab(None));
+    cmd(true, g::CLOSE, "關閉分頁", "Ctrl+W", Action::CloseTab(st.active));
+    cmd(!t.back.is_empty(), g::BACK, "上一頁", "Alt+←", Action::Back);
+    cmd(!t.forward.is_empty(), g::FORWARD, "下一頁", "Alt+→", Action::Forward);
+    cmd(t.location.parent().is_some(), g::UP, "上一層", "Alt+↑", Action::Up);
+    cmd(true, g::REFRESH, "重新整理", "F5", Action::Refresh);
+    cmd(true, g::DETAILS_PANE, "切換詳細資料窗格", "Alt+P", Action::ToggleDetailsPane);
+    cmd(true, g::EYE, "切換顯示隱藏的項目", "", Action::ToggleHidden);
+    cmd(true, g::FILE, "切換顯示副檔名", "", Action::ToggleExtensions);
+    cmd(true, g::CHECK, "切換項目核取方塊", "", Action::ToggleCheckboxes);
+    if !page {
+        for (k, m) in ViewMode::ALL.into_iter().enumerate() {
+            let keys = format!("Ctrl+Shift+{}", k + 1);
+            cmd(t.view != m, g::GRID, &format!("檢視：{}", m.label()), &keys, Action::SetView(m));
+        }
+        for k in SortKey::ALL {
+            cmd(t.sort != k, g::SORT, &format!("排序方式：{}", k.label()), "", Action::SetSort(k));
+        }
+        cmd(!t.ascending, g::SORT, "排序：遞增", "", Action::SetAscending(true));
+        cmd(t.ascending, g::SORT, "排序：遞減", "", Action::SetAscending(false));
+        cmd(t.group_by.is_some(), g::VIEW, "取消分組", "", Action::SetGroup(None));
+        for k in SortKey::ALL {
+            cmd(t.group_by != Some(k), g::VIEW, &format!("分組方式：{}", k.label()), "", Action::SetGroup(Some(k)));
+        }
+        cmd(!t.filter.is_empty(), g::FILTER, "清除篩選", "", Action::ClearFilter);
+    }
+    if on(Plugin::Tags) && files {
+        for (k, (name, _)) in tags::COLORS.iter().enumerate() {
+            cmd(true, g::TAG, &format!("標上{name}標籤"), "", Action::SetTag(sel.clone(), Some(k)));
+        }
+        cmd(sel.iter().any(|p| st.tags.get(p).is_some()), g::TAG, "移除標籤", "", Action::SetTag(sel.clone(), None));
+    }
+    for p in Plugin::ALL {
+        let verb = if on(p) { "關閉" } else { "開啟" };
+        cmd(true, g::GEAR, &format!("{verb}插件：{}", p.name()), "", Action::TogglePlugin(p));
+    }
+
+    // 位置
+    let mut seen: HashSet<PathBuf> = here.into_iter().collect();
+    for (loc, glyph, name) in [
+        (Location::Home, g::HOME, "常用"),
+        (Location::Gallery, g::PICTURE, "圖庫"),
+        (Location::ThisPc, g::THIS_PC, "本機"),
+        (Location::Network, g::NETWORK, "網路"),
+    ] {
+        if t.location != loc {
+            v.push(Command { glyph, dot: None, label: name.into(), detail: String::new(), action: Action::Navigate(loc) });
+        }
+    }
+    let mut folder = |glyph, name: String, p: &Path, action: Action| {
+        if seen.insert(p.to_path_buf()) {
+            v.push(Command { glyph, dot: None, label: name, detail: p.display().to_string(), action });
+        }
+    };
+    for q in &st.places.quick {
+        folder(g::FOLDER, q.name.clone(), &q.path, Action::Navigate(Location::Path(q.path.clone())));
+    }
+    for d in &st.places.drives {
+        folder(g::DRIVE, d.name.clone(), &d.path, Action::Navigate(Location::Path(d.path.clone())));
+    }
+    for l in t.back.iter().rev() {
+        if let Some(p) = l.full_path() {
+            folder(g::CLOCK, l.title(), &p, Action::Navigate(l.clone()));
+        }
+    }
+    for r in &st.places.recent {
+        if let Some(d) = r.path.parent() {
+            folder(g::FOLDER, places::display_name(d), d, Action::Navigate(Location::Path(d.to_path_buf())));
+        }
+    }
+    if on(Plugin::Tags) && !st.tags.is_empty() {
+        let mut tagged: Vec<(usize, &PathBuf)> = st.tags.all().collect();
+        tagged.sort();
+        for (c, p) in tagged {
+            let (name, color) = tags::COLORS[c];
+            v.push(Command {
+                glyph: g::TAG,
+                dot: Some(color),
+                label: places::display_name(p),
+                detail: format!("{name}標籤　{}", p.parent().unwrap_or(p).display()),
+                action: Action::RevealInFolder(p.clone()),
+            });
+        }
+    }
+    v
+}
+
+fn looks_like_path(q: &str) -> bool {
+    let q = q.trim_start_matches('"');
+    let mut c = q.chars();
+    let drive = c.next().is_some_and(|c| c.is_ascii_alphabetic()) && c.next() == Some(':');
+    drive || q.starts_with(r"\\") || q.starts_with('%') || q.starts_with("shell:")
+}
+
+/// 模糊比對：每個字詞的字元要依序出現在 `text` 裡。連續、或落在字詞開頭的分數較高。
+fn score(query: &str, text: &str) -> Option<i32> {
+    let t: Vec<char> = text.to_lowercase().chars().take(200).collect();
+    let mut sum = 0;
+    for word in query.to_lowercase().split_whitespace() {
+        sum += word_score(&word.chars().collect::<Vec<_>>(), &t)?;
+    }
+    Some(sum - t.len() as i32 / 8)
+}
+
+fn word_score(q: &[char], t: &[char]) -> Option<i32> {
+    let bonus = |j: usize| {
+        let c = t[j];
+        let wide = |c: char| c as u32 > 0x2e80;
+        match j.checked_sub(1).map(|k| t[k]) {
+            None => 12,
+            Some(p) if !p.is_alphanumeric() => 9,
+            // 中英文交界也算字詞開頭
+            Some(p) if wide(p) != wide(c) => 9,
+            _ => 0,
+        }
+    };
+    // best[j]：目前這個字元剛好對到 t[j] 時的最高分
+    let mut best: Vec<Option<i32>> =
+        t.iter().enumerate().map(|(j, c)| (Some(c) == q.first()).then(|| 4 + bonus(j) - (j as i32).min(6))).collect();
+    for c in q.iter().skip(1) {
+        let mut next = vec![None; t.len()];
+        // 前面隔著空隙的最佳分數，每多隔一格扣一分
+        let mut gap: Option<i32> = None;
+        for j in 1..t.len() {
+            let near = best[j - 1].map(|s| s + 10);
+            if t[j] == *c {
+                next[j] = near.max(gap).map(|s| s + 4 + bonus(j));
+            }
+            gap = gap.max(best[j - 1]).map(|s| s - 1);
+        }
+        best = next;
+    }
+    best.into_iter().flatten().max()
+}
+
+// ───────────── 批次重新命名 ─────────────
+
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+enum Case {
+    #[default]
+    Keep,
+    Upper,
+    Lower,
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+struct Rules {
+    /// 整個換成這個名稱；空白 = 沿用原本的
+    name: String,
+    find: String,
+    with: String,
+    prefix: String,
+    suffix: String,
+    number: bool,
+    start: String,
+    digits: String,
+    case: Case,
+    extension: bool,
+}
+
+struct Target {
+    path: PathBuf,
+    name: String,
+    dir: bool,
+}
+
+struct Rename {
+    items: Vec<Target>,
+    /// 同資料夾裡不改名的其他項目：(資料夾, 小寫名稱)
+    others: HashSet<(PathBuf, String)>,
+    rules: Rules,
+    /// 依 `done` 這組規則算出的結果與問題
+    done: Option<Rules>,
+    result: Vec<(String, Option<&'static str>)>,
+    fresh: bool,
+}
+
+impl Rename {
+    fn new(st: &AppState) -> State {
+        let t = st.tab();
+        let usable = |e: &&Entry| e.path.parent().is_some() && zipfs::inside(&e.path).is_none();
+        let mut pick: Vec<&Entry> = t.selected_entries();
+        if pick.is_empty() && t.selection.set.is_empty() {
+            pick = t.visible.iter().map(|&i| &t.entries[i]).collect();
+        }
+        let items: Vec<Target> = pick
+            .into_iter()
+            .filter(usable)
+            .map(|e| Target {
+                path: e.path.clone(),
+                // 不用顯示名稱，才會包含副檔名
+                name: e.path.file_name().map_or_else(|| e.name.clone(), |n| n.to_string_lossy().into_owned()),
+                dir: e.is_dir(),
+            })
+            .collect();
+        if items.is_empty() {
+            return State::Nothing("這裡沒有可以重新命名的項目。請先打開資料夾並選取檔案。");
+        }
+        let own: HashSet<&PathBuf> = items.iter().map(|i| &i.path).collect();
+        let others = t.entries.iter().filter(|e| !own.contains(&e.path)).filter_map(|e| place(&e.path)).collect();
+        let rules = Rules { start: "1".into(), digits: "2".into(), ..Rules::default() };
+        State::Rename(Rename { items, others, rules, done: None, result: vec![], fresh: true })
+    }
+
+    fn show(&mut self, ui: &mut Ui, out: &mut Vec<Action>) {
+        let r = &mut self.rules;
+        let w = ui.available_width();
+        let half = ((w - 16.0) / 2.0).floor();
+        let labelled = |ui: &mut Ui, id: &str, label: &str, text: &mut String, w: f32, hint: &str| {
+            const LABEL: f32 = 56.0;
+            let (l, _) = ui.allocate_exact_size(vec2(LABEL - 8.0, 30.0), Sense::hover());
+            ui.painter().text(l.left_center(), Align2::LEFT_CENTER, label, theme::body(), theme::c().text_dim);
+            field(ui, id, text, w - LABEL, 30.0, hint)
+        };
+        ui.horizontal(|ui| {
+            let f = labelled(ui, "find", "尋找", &mut r.find, half, "");
+            if std::mem::take(&mut self.fresh) {
+                f.request_focus();
+            }
+            ui.add_space(8.0);
+            labelled(ui, "with", "取代為", &mut r.with, half, "空白 = 刪掉找到的文字");
+        });
+        ui.horizontal(|ui| {
+            labelled(ui, "prefix", "前綴", &mut r.prefix, half, "加在最前面");
+            ui.add_space(8.0);
+            labelled(ui, "suffix", "後綴", &mut r.suffix, half, "加在副檔名之前");
+        });
+        ui.horizontal(|ui| {
+            labelled(ui, "name", "新名稱", &mut r.name, half, "空白 = 沿用原本的名稱");
+            ui.add_space(8.0);
+            check(ui, &mut r.number, "編號");
+            if r.number {
+                for (id, label, text) in [("start", "從", &mut r.start), ("digits", "位數", &mut r.digits)] {
+                    ui.add_space(4.0);
+                    dim(ui, label);
+                    field(ui, id, text, 52.0, 30.0, "");
+                    text.retain(|c| c.is_ascii_digit());
+                    text.truncate(if id == "digits" { 1 } else { 9 });
+                }
+            }
+        });
+        ui.horizontal(|ui| {
+            dim(ui, "大小寫");
+            ui.add_space(6.0);
+            for (c, label) in [(Case::Keep, "不變"), (Case::Upper, "大寫"), (Case::Lower, "小寫")] {
+                let (b, resp) = ui.allocate_exact_size(vec2(52.0, 28.0), Sense::click());
+                if resp.clicked() {
+                    r.case = c;
+                }
+                let k = theme::c();
+                let on = r.case == c;
+                let fill = if on { k.accent } else if resp.hovered() { k.pill_hover } else { k.pill };
+                ui.painter().rect_filled(b, 14.0, fill);
+                let color = if on { k.on_accent } else { k.text };
+                ui.painter().text(b.center(), Align2::CENTER_CENTER, label, theme::body(), color);
+            }
+            ui.add_space(16.0);
+            check(ui, &mut r.extension, "包含副檔名");
+        });
+
+        if self.done.as_ref() != Some(&self.rules) {
+            let names = renamed(&self.items, &self.rules);
+            let bad = problems(&self.items, &names, &self.others);
+            self.result = names.into_iter().zip(bad).collect();
+            self.done = Some(self.rules.clone());
+        }
+        let changed = self.result.iter().zip(&self.items).filter(|((n, _), i)| *n != i.name).count();
+        let bad = self.result.iter().filter(|r| r.1.is_some()).count();
+
+        ui.add_space(6.0);
+        let c = theme::c();
+        let list_h = (ui.available_height() - 48.0).max(60.0);
+        Frame::NONE.fill(c.bg).corner_radius(6.0).inner_margin(Margin::same(6)).show(ui, |ui| {
+            ui.spacing_mut().item_spacing.y = 0.0;
+            ScrollArea::vertical()
+                .id_salt("rename_list")
+                .max_height(list_h - 12.0)
+                .min_scrolled_height(list_h - 12.0)
+                .auto_shrink(false)
+                .show_rows(ui, 26.0, self.items.len(), |ui, range| {
+                    for i in range {
+                        let (old, (new, bad)) = (&self.items[i].name, &self.result[i]);
+                        let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), 26.0), Sense::hover());
+                        let r = r.shrink2(vec2(6.0, 0.0));
+                        let mid = r.center().x;
+                        let left = r.with_max_x(mid - 16.0);
+                        text_clipped(ui, left, Align2::LEFT_CENTER, old, theme::body(), c.text_dim);
+                        ui.painter().text(r.center(), Align2::CENTER_CENTER, g::FORWARD, theme::glyph(9.0), c.text_disabled);
+                        let mut right = r.with_min_x(mid + 16.0);
+                        if let Some(m) = bad {
+                            let w = text_width(ui, m).min(right.width() * 0.6);
+                            let m_rect = right.with_min_x(right.max.x - w);
+                            text_clipped(ui, m_rect, Align2::RIGHT_CENTER, m, theme::body(), c.error);
+                            right.max.x -= w + 10.0;
+                        }
+                        let color = match bad {
+                            Some(_) => c.error,
+                            None if new != old => c.text,
+                            None => c.text_disabled,
+                        };
+                        let font = if new != old { theme::bold(12.0) } else { theme::body() };
+                        text_clipped(ui, right, Align2::LEFT_CENTER, new, font, color);
+                    }
+                });
+        });
+        ui.add_space(4.0);
+        ui.horizontal(|ui| {
+            if button(ui, &format!("重新命名 {} 個項目", thousands(changed as u64)), true, changed > 0 && bad == 0) {
+                let list = self.items.iter().zip(&self.result).filter(|(i, r)| i.name != r.0);
+                out.push(Action::CloseTool);
+                out.push(Action::RenameMany(list.map(|(i, r)| (i.path.clone(), r.0.clone())).collect()));
+            }
+            if bad > 0 {
+                ui.colored_label(c.error, format!("{} 個項目的新名稱有問題", thousands(bad as u64)));
+            } else {
+                dim(ui, "完成後可以按 Ctrl+Z 整批復原");
+            }
+        });
+    }
+}
+
+/// (所在資料夾, 小寫名稱)，用來判斷撞名
+fn place(p: &Path) -> Option<(PathBuf, String)> {
+    Some((p.parent()?.to_path_buf(), p.file_name()?.to_string_lossy().to_lowercase()))
+}
+
+/// 主檔名與副檔名（含句點）；資料夾和 `.gitignore` 這類沒有副檔名。
+fn split_ext(name: &str, dir: bool) -> (&str, &str) {
+    match name.rfind('.').filter(|&i| i > 0 && !dir) {
+        Some(i) => name.split_at(i),
+        None => (name, ""),
+    }
+}
+
+fn renamed(items: &[Target], r: &Rules) -> Vec<String> {
+    let start: u64 = r.start.parse().unwrap_or(1);
+    let digits: usize = r.digits.parse().unwrap_or(1);
+    let edit = |s: &str| {
+        let s = if r.name.is_empty() { s } else { &r.name };
+        let s = if r.find.is_empty() { s.to_owned() } else { s.replace(&r.find, &r.with) };
+        match r.case {
+            Case::Keep => s,
+            Case::Upper => s.to_uppercase(),
+            Case::Lower => s.to_lowercase(),
+        }
+    };
+    items
+        .iter()
+        .enumerate()
+        .map(|(k, i)| {
+            let (stem, ext) = split_ext(&i.name, i.dir);
+            // 前後綴和編號永遠加在主檔名，否則會跑到副檔名後面
+            let whole = if r.extension { edit(&i.name) } else { edit(stem) + ext };
+            let (stem, ext) = if r.extension { split_ext(&whole, i.dir) } else { whole.split_at(whole.len() - ext.len()) };
+            let number = if r.number { format!(" {:0digits$}", start + k as u64) } else { String::new() };
+            format!("{}{stem}{number}{}{ext}", r.prefix, r.suffix).trim_start().to_owned()
+        })
+        .collect()
+}
+
+fn problems(items: &[Target], names: &[String], others: &HashSet<(PathBuf, String)>) -> Vec<Option<&'static str>> {
+    let keys: Vec<(PathBuf, String)> = items
+        .iter()
+        .zip(names)
+        .map(|(i, n)| (i.path.parent().unwrap_or(Path::new("")).to_path_buf(), n.to_lowercase()))
+        .collect();
+    let mut count: HashMap<&(PathBuf, String), usize> = HashMap::new();
+    for k in &keys {
+        *count.entry(k).or_default() += 1;
+    }
+    items
+        .iter()
+        .zip(names)
+        .zip(&keys)
+        .map(|((i, n), k)| {
+            if *n == i.name {
+                // 沒有要改的項目不會是問題，撞上它的那一個才是
+                None
+            } else if let Some(m) = ops::bad_name(n) {
+                Some(m)
+            } else if count[k] > 1 {
+                Some("名稱重複")
+            } else if others.contains(k) {
+                Some("資料夾裡已經有這個名稱")
+            } else {
+                None
+            }
+        })
+        .collect()
+}
+
+// ───────────── 空間分析 ─────────────
+
+struct Disk {
+    root: PathBuf,
+    task: Option<Task<Node>>,
+    tree: Node,
+    /// 從根部往下走到目前顯示的資料夾
+    trail: Vec<usize>,
+    picked: Option<PathBuf>,
+}
+
+const HUES: [Color32; 8] = [
+    Color32::from_rgb(0x2b, 0x74, 0xb8),
+    Color32::from_rgb(0xb0, 0x5a, 0x2c),
+    Color32::from_rgb(0x2f, 0x86, 0x55),
+    Color32::from_rgb(0x7b, 0x52, 0xab),
+    Color32::from_rgb(0xa8, 0x3f, 0x5e),
+    Color32::from_rgb(0x8a, 0x76, 0x1e),
+    Color32::from_rgb(0x1f, 0x82, 0x8a),
+    Color32::from_rgb(0x64, 0x6b, 0x78),
+];
+
+impl Disk {
+    fn new(ctx: &Context, root: PathBuf) -> Self {
+        let p = root.clone();
+        let task = Task::start(ctx, move |progress| scan::tree(&p, progress));
+        Disk { root, task: Some(task), tree: Node::default(), trail: vec![], picked: None }
+    }
+
+    fn node(&self) -> &Node {
+        self.trail.iter().fold(&self.tree, |n, &i| &n.children[i])
+    }
+
+    fn show(&mut self, ui: &mut Ui, out: &mut Vec<Action>) {
+        if let Some(t) = &self.task {
+            if let Some(n) = t.poll() {
+                (self.tree, self.task) = (n, None);
+            } else {
+                let (f, b) = (t.progress.files.load(Ordering::Relaxed), t.progress.bytes.load(Ordering::Relaxed));
+                let detail = format!("已讀取 {} 個檔案，共 {}", thousands(f), format_size(b));
+                working(ui, &format!("正在分析「{}」…", places::display_name(&self.root)), &detail);
+                return;
+            }
+        }
+        self.breadcrumbs(ui);
+        ui.add_space(4.0);
+
+        let node = self.node();
+        let c = theme::c();
+        let full = ui.available_rect_before_wrap();
+        let body = full.with_max_y(full.bottom() - 44.0);
+        let list_w = if full.width() > 620.0 { 260.0 } else { 0.0 };
+        let map = body.with_max_x(body.right() - if list_w > 0.0 { list_w + 14.0 } else { 0.0 });
+        let mut enter = None;
+        let mut pick = None;
+        ui.painter().rect_filled(map, 6.0, c.bg);
+        if node.bytes == 0 {
+            ui.painter().text(map.center(), Align2::CENTER_CENTER, "這個資料夾沒有佔用空間。", theme::body(), c.text_dim);
+        } else if node.children.is_empty() {
+            ui.painter().text(map.center(), Align2::CENTER_CENTER, "檔案都很小，沒有列出細項。", theme::body(), c.text_dim);
+        } else if let Some(i) = treemap(ui, node, map) {
+            let n = &node.children[i];
+            if n.children.is_empty() { pick = n.path.clone() } else { enter = Some(i) }
+        }
+
+        if list_w > 0.0 {
+            let area = body.with_min_x(body.right() - list_w);
+            let mut ui = ui.new_child(UiBuilder::new().max_rect(area).id_salt("disk_list"));
+            ui.spacing_mut().item_spacing.y = 0.0;
+            ScrollArea::vertical().id_salt(("disk_rows", self.trail.len())).auto_shrink(false).show_rows(
+                &mut ui,
+                38.0,
+                node.children.len(),
+                |ui, range| {
+                    for i in range {
+                        let n = &node.children[i];
+                        let on = n.path.is_some() && n.path == self.picked;
+                        let (r, resp) = row(ui, 38.0, on);
+                        let r = r.shrink2(vec2(8.0, 0.0));
+                        let share = n.bytes as f32 / node.bytes.max(1) as f32;
+                        let bar = Rect::from_min_size(pos2(r.left(), r.bottom() - 8.0), vec2(r.width(), 3.0));
+                        ui.painter().rect_filled(bar, 1.5, c.drive_track);
+                        ui.painter().rect_filled(bar.with_max_x(bar.left() + bar.width() * share), 1.5, HUES[i % HUES.len()]);
+                        let line = r.with_max_y(r.bottom() - 9.0);
+                        let size = format_size(n.bytes);
+                        let w = text_width(ui, &size);
+                        ui.painter().text(line.right_center(), Align2::RIGHT_CENTER, size, theme::body(), c.text_dim);
+                        let label = line.with_max_x(line.right() - w - 10.0);
+                        text_clipped(ui, label, Align2::LEFT_CENTER, &n.name, theme::body(), c.text);
+                        if resp.clicked() {
+                            if n.children.is_empty() { pick = n.path.clone() } else { enter = Some(i) }
+                        }
+                    }
+                },
+            );
+        }
+
+        let shown = node.path.clone();
+        let mut bottom = ui.new_child(UiBuilder::new().max_rect(full.with_min_y(full.bottom() - 34.0)).id_salt("disk_bottom"));
+        bottom.horizontal(|ui| {
+            if let Some(p) = shown.filter(|_| button(ui, "在檔案總管中開啟這個資料夾", false, true)) {
+                out.push(Action::CloseTool);
+                out.push(Action::Navigate(Location::Path(p)));
+            }
+            if let Some(p) = &self.picked {
+                if button(ui, "顯示選取的項目", false, true) {
+                    out.push(Action::CloseTool);
+                    out.push(Action::RevealInFolder(p.clone()));
+                }
+                let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), 32.0), Sense::hover());
+                text_clipped(ui, r, Align2::LEFT_CENTER, &p.display().to_string(), theme::body(), c.text_dim);
+            } else {
+                dim(ui, "點資料夾可以往裡面看");
+            }
+        });
+        if pick.is_some() {
+            self.picked = pick;
+        }
+        if let Some(i) = enter {
+            self.trail.push(i);
+            self.picked = None;
+        }
+    }
+
+    fn breadcrumbs(&mut self, ui: &mut Ui) {
+        let mut names = vec![places::display_name(&self.root)];
+        let mut n = &self.tree;
+        for &i in &self.trail {
+            n = &n.children[i];
+            names.push(n.name.clone());
+        }
+        let total = format!("{}　{} 個檔案", format_size(n.bytes), thousands(n.files));
+        let mut to = None;
+        let c = theme::c();
+        ui.horizontal(|ui| {
+            let (r, _) = ui.allocate_exact_size(Vec2::splat(28.0), Sense::hover());
+            let up = !self.trail.is_empty();
+            if icon_button(ui, r, "disk_up", g::BACK, 13.0, up).on_hover_text("上一層").clicked() {
+                to = Some(self.trail.len() - 1);
+            }
+            let (all, _) = ui.allocate_exact_size(vec2(ui.available_width(), 28.0), Sense::hover());
+            let w = text_width(ui, &total);
+            ui.painter().text(all.right_center(), Align2::RIGHT_CENTER, &total, theme::body(), c.text_dim);
+            // 放不下時從左邊開始省略，目前位置一定看得到
+            let widths: Vec<f32> = names.iter().map(|n| text_width(ui, n).min(200.0) + 12.0).collect();
+            let room = all.width() - w - 24.0;
+            let mut first = names.len() - 1;
+            let mut used = widths[first];
+            while first > 0 && used + widths[first - 1] + 14.0 <= room {
+                first -= 1;
+                used += widths[first] + 14.0;
+            }
+            let mut x = all.left();
+            for k in first..names.len() {
+                if k > first {
+                    ui.painter().text(
+                        pos2(x + 6.0, all.center().y),
+                        Align2::CENTER_CENTER,
+                        g::CHEVRON_RIGHT,
+                        theme::glyph(9.0),
+                        c.text_dim,
+                    );
+                    x += 14.0;
+                }
+                let r = Rect::from_min_size(pos2(x, all.top()), vec2(widths[k], all.height()));
+                let resp = ui.interact(r, Id::unique("disk_crumb").with(k), Sense::click());
+                if resp.hovered() {
+                    ui.painter().rect_filled(r, 4.0, theme::overlay(14));
+                }
+                text_clipped(ui, r.shrink2(vec2(5.0, 0.0)), Align2::LEFT_CENTER, &names[k], theme::body(), c.text);
+                if resp.clicked() {
+                    to = Some(k);
+                }
+                x += widths[k];
+            }
+        });
+        if let Some(k) = to {
+            self.trail.truncate(k);
+            self.picked = None;
+        }
+    }
+}
+
+/// 畫兩層方塊；回傳點到的第一層項目。
+fn treemap(ui: &Ui, node: &Node, area: Rect) -> Option<usize> {
+    const HEAD: f32 = 20.0;
+    let resp = ui.interact(area, Id::unique("disk_map"), Sense::click());
+    let pointer = resp.hover_pos();
+    let p = ui.painter().with_clip_rect(area.intersect(ui.clip_rect()));
+    let sizes: Vec<u64> = node.children.iter().map(|n| n.bytes).collect();
+    let mut hovered = None;
+    for (i, (r, n)) in squarify(&sizes, area).into_iter().zip(&node.children).enumerate() {
+        let r = r.shrink(1.0);
+        if r.width() < 1.0 || r.height() < 1.0 {
+            continue;
+        }
+        let base = HUES[i % HUES.len()];
+        let inside = pointer.is_some_and(|q| r.contains(q));
+        p.rect_filled(r, 3.0, if inside { base.lerp_to_gamma(Color32::WHITE, 0.12) } else { base });
+        if inside {
+            hovered = Some((i, n));
+        }
+        let label = |r: Rect, text: &str| {
+            if r.width() > 40.0 && r.height() > 15.0 {
+                text_clipped(ui, r.shrink2(vec2(5.0, 0.0)), Align2::LEFT_CENTER, text, theme::small(), Color32::WHITE);
+            }
+        };
+        let nested = !n.children.is_empty() && r.width() > 60.0 && r.height() > 56.0;
+        if !nested {
+            label(r.with_max_y((r.top() + HEAD).min(r.bottom())), &n.name);
+            if r.height() > 40.0 && r.width() > 60.0 {
+                label(Rect::from_min_size(pos2(r.left(), r.top() + 17.0), vec2(r.width(), 16.0)), &format_size(n.bytes));
+            }
+            continue;
+        }
+        label(r.with_max_y(r.top() + HEAD), &format!("{}　{}", n.name, format_size(n.bytes)));
+        let inner = Rect::from_min_max(pos2(r.left() + 3.0, r.top() + HEAD), r.max - Vec2::splat(3.0));
+        let sizes: Vec<u64> = n.children.iter().map(|n| n.bytes).collect();
+        for (k, (r, m)) in squarify(&sizes, inner).into_iter().zip(&n.children).enumerate() {
+            let r = r.shrink(0.5);
+            if r.width() < 2.0 || r.height() < 2.0 {
+                continue;
+            }
+            let on = pointer.is_some_and(|q| r.contains(q));
+            if on {
+                hovered = Some((i, m));
+            }
+            let shade = Color32::from_black_alpha(if on { 10 } else { 50 + (k % 3) as u8 * 18 });
+            p.rect_filled(r, 2.0, shade);
+            label(r.with_max_y((r.top() + 17.0).min(r.bottom())), &m.name);
+        }
+    }
+    let clicked = resp.clicked();
+    let (i, n) = hovered?;
+    resp.on_hover_ui_at_pointer(|ui| {
+        ui.set_max_width(480.0);
+        ui.label(n.path.as_ref().map_or_else(|| n.name.clone(), |p| p.display().to_string()));
+        dim(ui, &format!("{}，{} 個檔案", format_size(n.bytes), thousands(n.files)));
+    });
+    clicked.then_some(i)
+}
+
+/// 把 `area` 依大小切成盡量接近正方形的方塊。`sizes` 要由大到小；大小為 0 的得到空的方塊。
+fn squarify(sizes: &[u64], area: Rect) -> Vec<Rect> {
+    let mut out = Vec::with_capacity(sizes.len());
+    let total: f64 = sizes.iter().map(|&s| s as f64).sum();
+    let mut rest = area;
+    if total <= 0.0 || !area.is_positive() {
+        return vec![Rect::from_min_size(area.min, Vec2::ZERO); sizes.len()];
+    }
+    let scale = area.width() as f64 * area.height() as f64 / total;
+    let live = sizes.iter().take_while(|&&s| s > 0).count();
+    let mut i = 0;
+    while i < live {
+        let short = rest.width().min(rest.height()).max(0.001) as f64;
+        // 一排裡最扁的那塊有多扁
+        let worst = |sum: f64, big: f64, small: f64| {
+            let t = sum / short;
+            (big / (t * t)).max(t * t / small)
+        };
+        let big = sizes[i] as f64 * scale;
+        let (mut sum, mut end) = (big, i + 1);
+        while end < live {
+            let a = sizes[end] as f64 * scale;
+            if worst(sum + a, big, a) > worst(sum, big, sizes[end - 1] as f64 * scale) {
+                break;
+            }
+            sum += a;
+            end += 1;
+        }
+        let across = rest.width() >= rest.height();
+        let long = if across { rest.width() } else { rest.height() };
+        // 最後一排吃掉浮點誤差
+        let thick = if end == live { long } else { ((sum / short) as f32).min(long) };
+        let mut done = 0.0;
+        for &s in &sizes[i..end] {
+            let from = done / sum;
+            done += s as f64 * scale;
+            let to = done / sum;
+            out.push(if across {
+                let y = |f: f64| rest.top() + rest.height() * f as f32;
+                Rect::from_min_max(pos2(rest.left(), y(from)), pos2(rest.left() + thick, y(to)))
+            } else {
+                let x = |f: f64| rest.left() + rest.width() * f as f32;
+                Rect::from_min_max(pos2(x(from), rest.top()), pos2(x(to), rest.top() + thick))
+            });
+        }
+        if across { rest.min.x += thick } else { rest.min.y += thick }
+        i = end;
+    }
+    out.resize(sizes.len(), Rect::from_min_size(area.max, Vec2::ZERO));
+    out
+}
+
+// ───────────── 尋找重複檔案 ─────────────
+
+struct Duplicates {
+    root: PathBuf,
+    task: Option<Task<Vec<Same>>>,
+    groups: Vec<Copies>,
+    /// 清單的每一列：(第幾組, 第幾個檔案)；None = 該組的標題
+    rows: Vec<(usize, Option<usize>)>,
+    /// 丟掉之前再確認一次；結果是可以處理的組
+    checking: Option<Task<HashSet<usize>>>,
+    note: String,
+}
+
+struct Copies {
+    size: u64,
+    files: Vec<(Seen, bool)>,
+}
+
+impl Copies {
+    /// 每組至少留一個，所以最後一個沒勾的不能勾
+    fn toggle(&mut self, i: usize) {
+        let kept = self.files.iter().filter(|f| !f.1).count();
+        if self.files[i].1 || kept > 1 {
+            self.files[i].1 = !self.files[i].1;
+        }
+    }
+    fn ticked(&self) -> usize {
+        self.files.iter().filter(|f| f.1).count()
+    }
+}
+
+impl Duplicates {
+    fn new(ctx: &Context, root: PathBuf) -> Self {
+        let p = root.clone();
+        let task = Task::start(ctx, move |progress| scan::duplicates(&p, progress));
+        Duplicates { root, task: Some(task), groups: vec![], rows: vec![], checking: None, note: String::new() }
+    }
+
+    fn layout(&mut self) {
+        self.rows.clear();
+        for (g, x) in self.groups.iter().enumerate() {
+            self.rows.push((g, None));
+            self.rows.extend((0..x.files.len()).map(|f| (g, Some(f))));
+        }
+    }
+
+    fn check(&mut self, ctx: &Context) {
+        let ticked = self.groups.iter().enumerate().filter(|(_, g)| g.ticked() > 0);
+        let list: Vec<(usize, Vec<(Seen, bool)>)> = ticked.map(|(i, g)| (i, g.files.clone())).collect();
+        self.note.clear();
+        self.checking = Some(Task::start(ctx, move |p| {
+            list.into_iter().filter(|(_, f)| p.keep_going() && scan::still_same(f)).map(|(i, _)| i).collect()
+        }));
+    }
+
+    /// 拿掉已勾選的並回傳它們；確認時發現有變動的組整組略過。
+    fn take_ticked(&mut self, good: &HashSet<usize>) -> Vec<PathBuf> {
+        let mut gone = vec![];
+        let mut changed = 0;
+        for (i, g) in self.groups.iter_mut().enumerate().filter(|(_, g)| g.ticked() > 0) {
+            if !good.contains(&i) {
+                changed += 1;
+                g.files.clear();
+            }
+            g.files.retain(|(f, on)| {
+                if *on {
+                    gone.push(f.path.clone());
+                }
+                !on
+            });
+        }
+        if changed > 0 {
+            self.note = format!("有 {} 組檔案在掃描後變動過，已略過沒有刪除。", thousands(changed));
+        }
+        self.groups.retain(|g| g.files.len() > 1);
+        self.layout();
+        gone
+    }
+
+    fn show(&mut self, ui: &mut Ui, out: &mut Vec<Action>) {
+        if let Some(t) = &self.task {
+            if let Some(v) = t.poll() {
+                self.task = None;
+                self.groups = v
+                    .into_iter()
+                    .map(|s| Copies { size: s.size, files: s.files.into_iter().map(|f| (f, false)).collect() })
+                    .collect();
+                self.layout();
+            } else {
+                let (f, b) = (t.progress.files.load(Ordering::Relaxed), t.progress.bytes.load(Ordering::Relaxed));
+                let detail = format!("已找到 {} 個檔案，比對了 {}", thousands(f), format_size(b));
+                working(ui, &format!("正在尋找「{}」裡的重複檔案…", places::display_name(&self.root)), &detail);
+                return;
+            }
+        }
+        if let Some(good) = self.checking.as_ref().and_then(Task::poll) {
+            self.checking = None;
+            let gone = self.take_ticked(&good);
+            if !gone.is_empty() {
+                out.push(Action::Recycle(gone));
+            }
+        }
+        let c = theme::c();
+        if !self.note.is_empty() {
+            ui.colored_label(c.error, &self.note);
+        }
+        if self.groups.is_empty() {
+            dim(ui, "沒有內容相同的檔案。");
+            return;
+        }
+        // 確認期間不能再改勾選，否則確認的和刪除的會不一樣
+        let idle = self.checking.is_none();
+        let waste: u64 = self.groups.iter().map(|g| g.size * (g.files.len() as u64 - 1)).sum();
+        let (n, free) = self.groups.iter().fold((0, 0), |a, g| (a.0 + g.ticked(), a.1 + g.size * g.ticked() as u64));
+        ui.horizontal(|ui| {
+            let text = format!("{} 組相同的檔案，多佔了 {}", thousands(self.groups.len() as u64), format_size(waste));
+            ui.label(text);
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if button(ui, "全部不選", false, idle && n > 0) {
+                    self.groups.iter_mut().flat_map(|g| &mut g.files).for_each(|f| f.1 = false);
+                }
+                if button(ui, "每組保留一個", false, idle) {
+                    self.groups.iter_mut().for_each(|g| g.files.iter_mut().enumerate().for_each(|(i, f)| f.1 = i > 0));
+                }
+            });
+        });
+        ui.add_space(4.0);
+        let list_h = (ui.available_height() - 48.0).max(60.0);
+        let mut toggle = None;
+        Frame::NONE.fill(c.bg).corner_radius(6.0).inner_margin(Margin::same(6)).show(ui, |ui| {
+            ui.spacing_mut().item_spacing.y = 0.0;
+            ScrollArea::vertical()
+                .id_salt("same_list")
+                .max_height(list_h - 12.0)
+                .auto_shrink(false)
+                .show_rows(ui, 28.0, self.rows.len(), |ui, range| {
+                    for k in range {
+                        let (g, f) = self.rows[k];
+                        let group = &self.groups[g];
+                        let Some(f) = f else {
+                            let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), 28.0), Sense::hover());
+                            let text = format!("{} 個檔案，每個 {}", group.files.len(), format_size(group.size));
+                            let at = pos2(r.left() + 6.0, r.center().y + 2.0);
+                            ui.painter().text(at, Align2::LEFT_CENTER, text, theme::bold(12.0), c.text);
+                            continue;
+                        };
+                        let (Seen { path, .. }, on) = &group.files[f];
+                        let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), 28.0), Sense::hover());
+                        let id = Id::unique("same_row").with((g, f));
+                        let tick = ui.interact(r.with_max_x(r.left() + 36.0), id.with("tick"), Sense::click());
+                        let b = Rect::from_center_size(pos2(r.left() + 20.0, r.center().y), Vec2::splat(16.0));
+                        paint_check(ui, b, *on, tick.hovered());
+                        if tick.clicked() {
+                            toggle = Some((g, f));
+                        }
+                        let link = r.with_min_x(r.left() + 38.0);
+                        let resp = ui.interact(link, id, Sense::click());
+                        if resp.hovered() {
+                            ui.painter().rect_filled(link, 4.0, theme::overlay(12));
+                        }
+                        let text = path.strip_prefix(&self.root).unwrap_or(path).display().to_string();
+                        let color = if *on { c.text_disabled } else { c.text };
+                        text_clipped(ui, link.shrink2(vec2(6.0, 0.0)), Align2::LEFT_CENTER, &text, theme::body(), color);
+                        if resp.on_hover_text(format!("在資料夾中顯示\n{}", path.display())).clicked() {
+                            out.push(Action::CloseTool);
+                            out.push(Action::RevealInFolder(path.clone()));
+                        }
+                    }
+                });
+        });
+        if let Some((g, f)) = toggle.filter(|_| idle) {
+            self.groups[g].toggle(f);
+        }
+        ui.add_space(4.0);
+        ui.horizontal(|ui| {
+            if button(ui, &format!("把勾選的 {} 個檔案丟到資源回收筒", thousands(n as u64)), true, idle && n > 0) {
+                self.check(ui.ctx());
+            }
+            dim(ui, &if !idle { "正在確認檔案沒有變動…".into() } else if n > 0 { format!("可以空出 {}", format_size(free)) } else { "每組至少會保留一個檔案".into() });
+        });
+    }
+}
+
+// ───────────── 檔案雜湊值 ─────────────
+
+struct Checksum {
+    path: PathBuf,
+    task: Option<Task<Result<Vec<String>, String>>>,
+    /// 檔案大小；背景讀到之前是 0
+    size: Arc<AtomicU64>,
+    result: Result<Vec<String>, String>,
+    expected: String,
+    copied: Option<usize>,
+}
+
+impl Checksum {
+    fn new(ctx: &Context, path: PathBuf) -> Self {
+        let size = Arc::new(AtomicU64::new(0));
+        let (p, s) = (path.clone(), size.clone());
+        let task = Task::start(ctx, move |progress| {
+            if places::wsl_missing(&p) {
+                return Err("找不到這個檔案。".into());
+            }
+            let m = std::fs::metadata(&p).map_err(|e| ops::io_message(&e))?;
+            if m.is_dir() {
+                return Err("資料夾沒有雜湊值，請選取檔案。".into());
+            }
+            // 內容只在雲端，讀取會觸發下載
+            if m.file_attributes() & (0x1000 | 0x4_0000 | 0x40_0000) != 0 {
+                return Err("這個檔案只存在雲端，下載後才能計算。".into());
+            }
+            s.store(m.len(), Ordering::Relaxed);
+            let tick = |n| {
+                progress.bytes.fetch_add(n, Ordering::Relaxed);
+                progress.keep_going()
+            };
+            hash::file(&p, &Algorithm::ALL, u64::MAX, tick).map(|v| v.iter().map(|h| hash::hex(h)).collect())
+        });
+        Checksum { path, task: Some(task), size, result: Ok(vec![]), expected: String::new(), copied: None }
+    }
+
+    fn show(&mut self, ui: &mut Ui, out: &mut Vec<Action>) {
+        let c = theme::c();
+        let w = ui.available_width();
+        let (r, _) = ui.allocate_exact_size(vec2(w, 20.0), Sense::hover());
+        text_clipped(ui, r, Align2::LEFT_CENTER, &places::display_name(&self.path), theme::bold(12.0), c.text);
+        let (r, _) = ui.allocate_exact_size(vec2(w, 18.0), Sense::hover());
+        let folder = self.path.parent().unwrap_or(&self.path).display().to_string();
+        text_clipped(ui, r, Align2::LEFT_CENTER, &folder, theme::body(), c.text_dim);
+        ui.add_space(8.0);
+        if let Some(t) = &self.task {
+            if let Some(v) = t.poll() {
+                (self.result, self.task) = (v, None);
+            } else {
+                let (all, done) = (self.size.load(Ordering::Relaxed), t.progress.bytes.load(Ordering::Relaxed));
+                let (r, _) = ui.allocate_exact_size(vec2(w, 6.0), Sense::hover());
+                ui.painter().rect_filled(r, 3.0, c.drive_track);
+                let part = if all > 0 { (done as f32 / all as f32).min(1.0) } else { 0.0 };
+                ui.painter().rect_filled(r.with_max_x(r.left() + r.width() * part), 3.0, c.accent);
+                ui.add_space(4.0);
+                dim(ui, &format!("正在計算… {} / {}", format_size(done), format_size(all)));
+                ui.ctx().request_repaint_after(Duration::from_millis(60));
+                return;
+            }
+        }
+        let hashes = match &self.result {
+            Ok(v) => v,
+            Err(m) => {
+                ui.colored_label(c.error, m);
+                return;
+            }
+        };
+        let expected = parse_expected(&self.expected);
+        for (i, (a, h)) in Algorithm::ALL.into_iter().zip(hashes).enumerate() {
+            ui.horizontal(|ui| {
+                let (l, _) = ui.allocate_exact_size(vec2(58.0, 32.0), Sense::hover());
+                ui.painter().text(l.left_center(), Align2::LEFT_CENTER, a.label(), theme::body(), c.text_dim);
+                let (r, _) = ui.allocate_exact_size(vec2(w - 58.0 - 8.0 - 84.0, 32.0), Sense::hover());
+                ui.painter().rect_filled(r, 4.0, c.bg);
+                let hit = expected.as_deref() == Some(h);
+                let color = if hit { c.accent } else { c.text };
+                text_clipped(ui, r.shrink2(vec2(8.0, 0.0)), Align2::LEFT_CENTER, h, egui::FontId::monospace(11.0), color);
+                if button(ui, if self.copied == Some(i) { "已複製" } else { "複製" }, false, true) {
+                    self.copied = Some(i);
+                    out.push(Action::CopyText(h.clone()));
+                }
+            });
+        }
+        ui.add_space(8.0);
+        dim(ui, "與網站提供的值比對");
+        field(ui, "expected", &mut self.expected, w, 32.0, "貼上 MD5、SHA-1 或 SHA-256");
+        if self.expected.trim().is_empty() {
+            return;
+        }
+        ui.add_space(4.0);
+        let same = expected.as_ref().map(|e| hashes.iter().any(|h| h == e));
+        let (glyph, color, text) = match same {
+            Some(true) => (g::CHECK, Color32::from_rgb(0x3f, 0xb0, 0x5a), "相符，檔案內容正確。"),
+            Some(false) => (g::WARNING, c.error, "不相符！這個檔案和提供的值不一樣。"),
+            None => (g::INFO, c.text_dim, "這看起來不是 MD5、SHA-1 或 SHA-256。"),
+        };
+        let (r, _) = ui.allocate_exact_size(vec2(w, 24.0), Sense::hover());
+        ui.painter().text(pos2(r.left() + 9.0, r.center().y), Align2::CENTER_CENTER, glyph, theme::glyph(14.0), color);
+        ui.painter().text(pos2(r.left() + 26.0, r.center().y), Align2::LEFT_CENTER, text, theme::bold(12.0), color);
+    }
+}
+
+/// 從貼上的文字找出雜湊值：不管大小寫、中間的空白，以及前後的檔名或演算法名稱。
+fn parse_expected(s: &str) -> Option<String> {
+    let fits = |n: usize| matches!(n, 32 | 40 | 64);
+    let is_hex = |t: &str| !t.is_empty() && t.bytes().all(|b| b.is_ascii_hexdigit());
+    let s = s.to_ascii_lowercase();
+    let words: Vec<&str> = s.split(|c: char| !c.is_ascii_alphanumeric()).filter(|w| !w.is_empty()).collect();
+    if let Some(w) = words.iter().find(|w| is_hex(w) && fits(w.len())) {
+        return Some((*w).to_owned());
+    }
+    // 「AB CD EF …」這種分段寫法：把連續的十六進位片段接起來
+    words.split(|w| !is_hex(w)).map(<[&str]>::concat).find(|t| fits(t.len()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn fuzzy() {
+        assert!(score("nf", "New Folder").is_some());
+        assert!(score("fn", "New Folder").is_none());
+        assert!(score("新資", "新增資料夾").is_some());
+        assert!(score("資新", "新增資料夾").is_none());
+        // 每個字詞各自比對，順序不拘
+        assert!(score("tiles 檢視", "檢視：Tiles").is_some());
+        assert!(score("doc", "Documents") > score("doc", "old records"));
+        assert!(score("重新命名", "重新命名") > score("重新命名", "批次重新命名"));
+        assert!(score("下載", "下載") > score("下載", "下一個載入"));
+        assert!(score("sr", "src root") > score("sr", "misread"));
+        assert!(score("a", "").is_none());
+        assert!(looks_like_path(r"c:\x") && looks_like_path(r"\\nas\a") && looks_like_path("%temp%") && !looks_like_path("cd"));
+    }
+
+    fn targets(names: &[&str]) -> Vec<Target> {
+        // 結尾是「\」的當成資料夾
+        let make = |n: &&str| {
+            let name = n.trim_end_matches('\\').to_owned();
+            Target { path: Path::new(r"C:\d").join(&name), dir: n.ends_with('\\'), name }
+        };
+        names.iter().map(make).collect()
+    }
+    fn rules() -> Rules {
+        Rules { start: "1".into(), digits: "2".into(), ..Rules::default() }
+    }
+
+    #[test]
+    fn rename_rules() {
+        let t = targets(&["IMG_1.JPG", ".env", "v1.2\\"]);
+        assert_eq!(renamed(&t, &rules()), ["IMG_1.JPG", ".env", "v1.2"]);
+        let r = Rules { find: "IMG".into(), with: "照片".into(), prefix: "a-".into(), suffix: "-z".into(), ..rules() };
+        assert_eq!(renamed(&t, &r), ["a-照片_1-z.JPG", "a-.env-z", "a-v1.2-z"]);
+        let r = Rules { name: "旅行".into(), number: true, start: "9".into(), ..rules() };
+        assert_eq!(renamed(&t, &r), ["旅行 09.JPG", "旅行 10", "旅行 11"]);
+        let r = Rules { case: Case::Lower, ..rules() };
+        assert_eq!(renamed(&t, &r)[0], "img_1.JPG");
+        let r = Rules { case: Case::Lower, extension: true, number: true, ..rules() };
+        assert_eq!(renamed(&t, &r)[0], "img_1 01.jpg");
+        let r = Rules { find: ".JPG".into(), with: ".png".into(), extension: true, ..rules() };
+        assert_eq!(renamed(&t, &r)[0], "IMG_1.png");
+        // 沒有勾「包含副檔名」時，副檔名完全不動
+        let r = Rules { find: "JPG".into(), ..rules() };
+        assert_eq!(renamed(&t, &r)[0], "IMG_1.JPG");
+    }
+
+    #[test]
+    fn rename_problems() {
+        let t = targets(&["1.txt", "2.txt", "3.txt"]);
+        let none = HashSet::new();
+        let names = |v: [&str; 3]| v.map(str::to_owned);
+        // 彼此接龍是可以的
+        assert_eq!(problems(&t, &names(["2.txt", "3.txt", "4.txt"]), &none), [None; 3]);
+        // 撞上沒有要改的項目：只有要改的那個有問題
+        assert_eq!(problems(&t, &names(["2.TXT", "2.txt", "3.txt"]), &none), [Some("名稱重複"), None, None]);
+        let p = problems(&t, &names(["x", "X", "a?"]), &none);
+        assert!(p.iter().all(Option::is_some));
+        let others = HashSet::from([(PathBuf::from(r"C:\d"), "z.txt".to_owned())]);
+        assert!(problems(&t, &names(["Z.txt", "2.txt", "3.txt"]), &others)[0].is_some());
+        let far = HashSet::from([(PathBuf::from(r"C:\e"), "z.txt".to_owned())]);
+        assert_eq!(problems(&t, &names(["Z.txt", "2.txt", "3.txt"]), &far), [None; 3]);
+        // 只改大小寫
+        assert_eq!(problems(&t, &names(["1.TXT", "2.txt", "3.txt"]), &none), [None; 3]);
+    }
+
+    #[test]
+    fn treemap_covers_without_overlap() {
+        let area = Rect::from_min_size(pos2(10.0, 20.0), vec2(640.0, 400.0));
+        for sizes in [
+            vec![5],
+            vec![6, 6, 4, 3, 2, 2, 1],
+            (1..=60).rev().map(|n| n * n).collect::<Vec<u64>>(),
+            vec![1 << 40, 1000, 1, 0, 0],
+        ] {
+            let total: u64 = sizes.iter().sum();
+            let r = squarify(&sizes, area);
+            assert_eq!(r.len(), sizes.len());
+            let sum: f32 = r.iter().map(|r| r.area()).sum();
+            assert!((sum - area.area()).abs() < area.area() * 0.001, "{sum}");
+            for (i, a) in r.iter().enumerate() {
+                assert!(area.expand(0.01).contains_rect(*a) && a.width() >= 0.0 && a.height() >= 0.0);
+                let want = sizes[i] as f32 / total as f32 * area.area();
+                assert!((a.area() - want).abs() < area.area() * 0.001);
+                for b in &r[i + 1..] {
+                    let o = a.intersect(*b);
+                    assert!(o.width() <= 0.01 || o.height() <= 0.01, "{a} {b}");
+                }
+            }
+        }
+        assert_eq!(squarify(&[0, 0], area).len(), 2);
+        assert_eq!(squarify(&[3, 1], Rect::from_min_size(pos2(0.0, 0.0), Vec2::ZERO)).len(), 2);
+        assert!(squarify(&[], area).is_empty());
+    }
+
+    #[test]
+    fn expected_hash() {
+        let md5 = "900150983cd24fb0d6963f7d28e17f72";
+        assert_eq!(parse_expected(md5).as_deref(), Some(md5));
+        assert_eq!(parse_expected(&format!("  {} *a file.zip\n", md5.to_uppercase())).as_deref(), Some(md5));
+        assert_eq!(parse_expected(&format!("MD5 (abc.txt) = {md5}")).as_deref(), Some(md5));
+        assert_eq!(parse_expected("90015098 3cd24fb0 D6963F7D 28e17f72").as_deref(), Some(md5));
+        assert_eq!(parse_expected("90:01:50:98:3c:d2:4f:b0:d6:96:3f:7d:28:e1:7f:72").as_deref(), Some(md5));
+        assert_eq!(parse_expected("hello"), None);
+        assert_eq!(parse_expected("abcd"), None);
+    }
+
+    #[test]
+    fn a_group_never_loses_every_copy() {
+        let mut d = copies(&["a", "b", "c"].map(PathBuf::from));
+        for i in [0, 1, 2] {
+            d.groups[0].toggle(i);
+        }
+        assert_eq!(d.groups[0].ticked(), 2);
+        assert_eq!(d.take_ticked(&HashSet::from([0])), [PathBuf::from("a"), PathBuf::from("b")]);
+        assert!(d.groups.is_empty() && d.rows.is_empty() && d.note.is_empty());
+
+        // 有變動的組不刪，還要說明
+        let mut d = copies(&["a", "b"].map(PathBuf::from));
+        d.groups[0].toggle(1);
+        assert!(d.take_ticked(&HashSet::new()).is_empty());
+        assert!(d.groups.is_empty() && d.note.contains("1 組"));
+    }
+
+    fn copies(paths: &[PathBuf]) -> Duplicates {
+        let seen = |p: &PathBuf| {
+            let m = std::fs::metadata(p).ok();
+            let modified = m.as_ref().and_then(|m| m.modified().ok());
+            (Seen { path: p.clone(), size: m.map_or(0, |m| m.len()), modified }, false)
+        };
+        let groups = vec![Copies { size: 9, files: paths.iter().map(seen).collect() }];
+        let mut d =
+            Duplicates { root: PathBuf::new(), task: None, groups, rows: vec![], checking: None, note: String::new() };
+        d.layout();
+        d
+    }
+
+    /// 不開視窗，只在記憶體裡排版。
+    struct Stage {
+        ctx: Context,
+        time: f64,
+    }
+    impl Stage {
+        fn new() -> Self {
+            let ctx = Context::default();
+            theme::install(&ctx, false);
+            Stage { ctx, time: 0.0 }
+        }
+        /// 跑一個 frame，回傳畫出來的文字
+        fn frame(&mut self, events: Vec<Event>, mut f: impl FnMut(&Context)) -> Vec<(String, Rect)> {
+            self.time += 0.1;
+            let screen = Rect::from_min_size(egui::Pos2::ZERO, vec2(1200.0, 800.0));
+            let input = egui::RawInput { screen_rect: Some(screen), time: Some(self.time), events, ..Default::default() };
+            let mut out = self.ctx.run_ui(input, |ui| f(ui.ctx()));
+            fn texts(s: &egui::Shape, v: &mut Vec<(String, Rect)>) {
+                match s {
+                    egui::Shape::Text(t) => v.push((t.galley.text().to_owned(), t.visual_bounding_rect())),
+                    egui::Shape::Vec(l) => l.iter().for_each(|s| texts(s, v)),
+                    _ => {}
+                }
+            }
+            let mut v = vec![];
+            out.textures_delta.clear();
+            out.shapes.drain(..).for_each(|s| texts(&s.shape, &mut v));
+            v
+        }
+        /// 在寫著 `label` 的地方按一下
+        fn click(&mut self, label: &str, mut f: impl FnMut(&Context)) {
+            self.frame(vec![], &mut f);
+            let t = self.frame(vec![], &mut f);
+            let at = t.iter().find(|t| t.0.contains(label)).unwrap_or_else(|| panic!("沒有「{label}」：{t:?}")).1.center();
+            let button = |pressed| Event::PointerButton {
+                pos: at,
+                button: egui::PointerButton::Primary,
+                pressed,
+                modifiers: Modifiers::NONE,
+            };
+            self.frame(vec![Event::PointerMoved(at)], &mut f);
+            self.frame(vec![button(true)], &mut f);
+            self.frame(vec![button(false)], &mut f);
+        }
+    }
+    fn press(key: Key) -> Vec<Event> {
+        let e = |pressed| Event::Key { key, physical_key: None, pressed, repeat: false, modifiers: Modifiers::NONE };
+        vec![e(true), e(false)]
+    }
+
+    #[test]
+    fn palette_keyboard() {
+        let mut s = Stage::new();
+        let command = |label: &str, action| Command { glyph: g::FILE, dot: None, label: label.into(), detail: "x".into(), action };
+        let mut all = vec![command("重新整理", Action::Refresh), command("上一頁", Action::Back), command("上一層", Action::Up)];
+        all.extend((0..50).map(|i| command(&format!("item {i}"), Action::ActivateTab(i))));
+        let hits = (0..all.len()).collect();
+        let mut p =
+            Palette { query: String::new(), all, hits, go: false, at: 0, offset: 0.0, composing: false, fresh: true };
+        let mut out = vec![];
+        for _ in 0..3 {
+            s.frame(vec![], |c| p.show(c, &mut out));
+        }
+        // 往上會繞到最後一個，而且要捲得到
+        s.frame(press(Key::ArrowUp), |c| p.show(c, &mut out));
+        s.frame(vec![], |c| p.show(c, &mut out));
+        assert!(s.frame(vec![], |c| p.show(c, &mut out)).iter().any(|t| t.0 == "item 49"));
+        s.frame(vec![Event::Text("上一".into())], |c| p.show(c, &mut out));
+        assert_eq!((p.query.as_str(), p.hits.len(), p.at), ("上一", 2, 0));
+        s.frame(press(Key::ArrowDown), |c| p.show(c, &mut out));
+        assert!(out.is_empty());
+        s.frame(press(Key::Enter), |c| p.show(c, &mut out));
+        assert!(matches!(out[..], [Action::CloseTool, Action::Up]), "{out:?}");
+        out.clear();
+        s.frame(press(Key::Escape), |c| p.show(c, &mut out));
+        assert!(matches!(out[..], [Action::CloseTool]), "{out:?}");
+        out.clear();
+        s.click("上一頁", |c| p.show(c, &mut out));
+        assert!(matches!(out[..], [Action::CloseTool, Action::Back]), "{out:?}");
+    }
+
+    #[test]
+    fn windows_work() {
+        let mut s = Stage::new();
+        let size = vec2(720.0, 600.0);
+
+        let rules = Rules { prefix: "a-".into(), ..rules() };
+        let items = targets(&["1.txt", "a-2.txt"]);
+        let mut r = Rename { items, others: HashSet::new(), rules, done: None, result: vec![], fresh: true };
+        let mut out = vec![];
+        s.click("重新命名 2 個項目", |c| card(c, Tool::BatchRename, size, &mut out, |ui, out| r.show(ui, out)));
+        let [Action::CloseTool, Action::RenameMany(v)] = &out[..] else { panic!("{out:?}") };
+        assert_eq!(v[1], (PathBuf::from(r"C:\d\a-2.txt"), "a-a-2.txt".to_owned()));
+        // 有問題時按鈕沒有作用
+        let mut out = vec![];
+        r.rules.prefix = "?".into();
+        s.click("重新命名 2 個項目", |c| card(c, Tool::BatchRename, size, &mut out, |ui, out| r.show(ui, out)));
+        assert!(out.is_empty(), "{out:?}");
+
+        let leaf = |n: &str, bytes| Node { name: n.into(), path: Some(n.into()), bytes, files: 1, ..Node::default() };
+        let sub = Node { children: vec![leaf("deep", 600), leaf("er", 100)], ..leaf("sub", 700) };
+        let tree = Node { children: vec![sub, leaf("file", 300)], ..leaf("root", 1000) };
+        let mut d = Disk { root: "root".into(), task: None, tree, trail: vec![], picked: None };
+        let mut out = vec![];
+        s.click("deep", |c| card(c, Tool::DiskMap, vec2(1040.0, 720.0), &mut out, |ui, out| d.show(ui, out)));
+        assert_eq!(d.trail, [0]);
+        s.click("在檔案總管中開啟", |c| card(c, Tool::DiskMap, vec2(1040.0, 720.0), &mut out, |ui, out| d.show(ui, out)));
+        let [Action::CloseTool, Action::Navigate(l)] = &out[..] else { panic!("{out:?}") };
+        assert_eq!(*l, Location::Path("sub".into()));
+        s.click("root", |c| card(c, Tool::DiskMap, vec2(1040.0, 720.0), &mut vec![], |ui, out| d.show(ui, out)));
+        assert!(d.trail.is_empty());
+
+        let dir = std::env::temp_dir().join(format!("explorer-tools-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let paths = ["a", "b", "c"].map(|n| dir.join(n));
+        paths.iter().for_each(|p| std::fs::write(p, "same").unwrap());
+        let mut d = copies(&paths);
+        let mut out = vec![];
+        s.click("每組保留一個", |c| card(c, Tool::Duplicates, size, &mut out, |ui, out| d.show(ui, out)));
+        s.click("丟到資源回收筒", |c| card(c, Tool::Duplicates, size, &mut out, |ui, out| d.show(ui, out)));
+        for _ in 0..200 {
+            if d.checking.is_none() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+            s.frame(vec![], |c| card(c, Tool::Duplicates, size, &mut out, |ui, out| d.show(ui, out)));
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
+        let [Action::Recycle(v)] = &out[..] else { panic!("{out:?}") };
+        assert_eq!(v[..], paths[1..]);
+
+        let result = Ok(vec!["0".repeat(32), "1".repeat(40), "2".repeat(64)]);
+        let size = Arc::new(AtomicU64::new(0));
+        let mut h = Checksum { path: "f".into(), task: None, size, result, expected: "3".repeat(64), copied: None };
+        let mut out = vec![];
+        let mut draw = |h: &mut Checksum, out: &mut Vec<Action>| {
+            s.click("複製", |c| card(c, Tool::Checksum, vec2(620.0, 0.0), out, |ui, out| h.show(ui, out)));
+            s.frame(vec![], |c| card(c, Tool::Checksum, vec2(620.0, 0.0), out, |ui, out| h.show(ui, out)))
+        };
+        assert!(draw(&mut h, &mut out).iter().any(|t| t.0.starts_with("不相符")));
+        assert!(matches!(&out[..], [Action::CopyText(t)] if *t == "0".repeat(32)), "{out:?}");
+        h.expected = format!("{} *f", "2".repeat(64));
+        assert!(draw(&mut h, &mut out).iter().any(|t| t.0.starts_with("相符")));
+    }
+}

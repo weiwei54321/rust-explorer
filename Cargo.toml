@@ -9,6 +9,9 @@ eframe = { version = "0.38.1", default-features = false, features = ["glow", "de
 notify = "9.0.1"
 png = "0.18.1"
 raw-window-handle = "0.6.2"
+# windows 的 #[implement] 巨集會直接引用這個套件
+windows-core = "0.101.0"
+zip = { version = "9.10.1", default-features = false, features = ["deflate"] }
 
 [dependencies.windows]
 version = "0.101.0"
@@ -18,7 +21,9 @@ features = [
     "Win32_Graphics_Dwm",
     "Win32_Graphics_Gdi",
     "Win32_Graphics_Imaging",
+    "Win32_Media_MediaFoundation",
     "Win32_Security",
+    "Win32_Security_Cryptography",
     "Win32_Storage_EnhancedStorage",
     "Win32_Storage_FileSystem",
     "Win32_System_Com",

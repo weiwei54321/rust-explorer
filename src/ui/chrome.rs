@@ -13,14 +13,10 @@ use self::menu::{Item, Mark};
 use self::pic::Pic;
 use super::{paint_icon, sidebar, text_clipped};
 use crate::backend::listing::format_size;
+use crate::backend::window;
 use crate::model::*;
+use crate::plugins::Plugin;
 use crate::theme::{self, g};
-
-/// 分頁列與導覽列、指令列之間的陰影線
-const SHADOW: Color32 = Color32::from_rgb(0x1d, 0x1d, 0x1d);
-const SEPARATOR: Color32 = Color32::from_rgb(0x2c, 0x2c, 0x2c);
-/// 網址列／搜尋框編輯中的底色
-const FIELD_EDIT: Color32 = Color32::from_rgb(0x1f, 0x1f, 0x1f);
 
 /// 檔案總管網址列用的螢幕圖示
 const MONITOR: &str = "\u{E7F4}";
@@ -72,21 +68,29 @@ pub fn show_top(ui: &mut Ui, st: &mut AppState, out: &mut Vec<Action>) {
     guard_popup_keys(&ctx, out);
     let mut s: State = ctx.data(|d| d.get_temp(state_id())).unwrap_or_default();
 
-    let h = theme::TABBAR_H + theme::NAVBAR_H + theme::CMDBAR_H;
+    // 原版在一般視窗的分頁上方留白，最大化時才貼齊頂端
+    let gap = if is_flush(&ctx) { 0.0 } else { theme::TAB_GAP };
+    let tabs_h = theme::TABBAR_H + gap;
+    let h = tabs_h + theme::NAVBAR_H + theme::CMDBAR_H;
     egui::Panel::top("chrome")
         .exact_size(h)
         .resizable(false)
         .show_separator_line(false)
-        .frame(Frame::NONE.fill(theme::BG))
+        .frame(Frame::NONE.fill(theme::c().bg))
         .show(ui, |ui| {
             let full = ui.max_rect();
             let row = |y: f32, h: f32| Rect::from_min_size(pos2(full.left(), full.top() + y), vec2(full.width(), h));
             // 導覽列先畫，作用中分頁的底部才能蓋住交界線
-            navbar(ui, row(theme::TABBAR_H, theme::NAVBAR_H), st, &mut s, out);
-            tabbar(ui, row(0.0, theme::TABBAR_H), st, &mut s, out);
-            cmdbar(ui, row(theme::TABBAR_H + theme::NAVBAR_H, theme::CMDBAR_H), st, out);
+            navbar(ui, row(tabs_h, theme::NAVBAR_H), st, &mut s, out);
+            tabbar(ui, row(0.0, tabs_h), gap, st, &mut s, out);
+            cmdbar(ui, row(tabs_h + theme::NAVBAR_H, theme::CMDBAR_H), st, out);
         });
     ctx.data_mut(|d| d.insert_temp(state_id(), s));
+}
+
+/// 視窗占滿螢幕（最大化或全螢幕）
+fn is_flush(ctx: &Context) -> bool {
+    ctx.input(|i| i.viewport().maximized.unwrap_or(false) || i.viewport().fullscreen.unwrap_or(false))
 }
 
 /// app.rs 在畫面之前就處理快速鍵；選單開著時按 Delete 之類的鍵不該動到檔案，Esc 則應該關掉選單。
@@ -127,7 +131,7 @@ fn hot(ui: &Ui, rect: Rect, id: Id, enabled: bool, on: bool) -> Response {
         0
     };
     if alpha > 0 {
-        ui.painter().rect_filled(rect, 4.0, Color32::from_white_alpha(alpha));
+        ui.painter().rect_filled(rect, 4.0, theme::overlay(alpha));
     }
     resp
 }
@@ -146,19 +150,19 @@ fn glyph_at(ui: &Ui, at: Pos2, glyph: &str, size: f32, color: Color32) {
 }
 
 fn text_width(ui: &Ui, text: &str, font: FontId) -> f32 {
-    ui.painter().layout_no_wrap(text.to_owned(), font, theme::TEXT).size().x
+    ui.painter().layout_no_wrap(text.to_owned(), font, theme::c().text).size().x
 }
 
 fn field_frame(ui: &Ui, rect: Rect, editing: bool) {
     let p = ui.painter();
     if editing {
-        p.rect_filled(rect, 4.0, FIELD_EDIT);
-        p.rect_stroke(rect, 4.0, Stroke::new(1.0, theme::LINE), egui::StrokeKind::Inside);
+        p.rect_filled(rect, 4.0, theme::c().edit);
+        p.rect_stroke(rect, 4.0, Stroke::new(1.0, theme::c().line), egui::StrokeKind::Inside);
         // Win11 編輯中欄位底部的強調線
         let clip = Rect::from_min_max(pos2(rect.left(), rect.bottom() - 2.0), rect.max);
-        p.with_clip_rect(clip.intersect(ui.clip_rect())).rect_filled(rect, 4.0, theme::ACCENT);
+        p.with_clip_rect(clip.intersect(ui.clip_rect())).rect_filled(rect, 4.0, theme::c().accent);
     } else {
-        p.rect_filled(rect, 4.0, theme::FIELD);
+        p.rect_filled(rect, 4.0, theme::c().field);
     }
 }
 
@@ -172,7 +176,7 @@ fn line_edit(ui: &mut Ui, rect: Rect, id: Id, text: &mut String, select_all: boo
         .frame(Frame::NONE)
         .margin(Margin::ZERO)
         .font(FontId::proportional(14.0))
-        .text_color(theme::TEXT)
+        .text_color(theme::c().text)
         .align(Align2::LEFT_CENTER)
         .desired_width(f32::INFINITY)
         .event_filter(EventFilter { tab: false, horizontal_arrows: true, vertical_arrows: true, escape: true });
@@ -193,11 +197,11 @@ fn tab_layout(avail: f32, n: usize) -> (f32, f32) {
     (w, (w * n as f32).min(avail.max(0.0)))
 }
 
-fn tabbar(ui: &mut Ui, rect: Rect, st: &mut AppState, s: &mut State, out: &mut Vec<Action>) {
+fn tabbar(ui: &mut Ui, rect: Rect, gap: f32, st: &mut AppState, s: &mut State, out: &mut Vec<Action>) {
     let ctx = ui.ctx().clone();
     let base = ui.scope_id().with("tabbar");
-    ui.painter().rect_filled(rect, 0.0, theme::TITLEBAR);
-    ui.painter().hline(rect.x_range(), rect.bottom() - 0.5, Stroke::new(1.0, SHADOW));
+    ui.painter().rect_filled(rect, 0.0, theme::c().titlebar);
+    ui.painter().hline(rect.x_range(), rect.bottom() - 0.5, Stroke::new(1.0, theme::c().tab_shadow));
 
     // 最底層：空白處拖曳移動視窗
     let bg = ui.interact(rect, base.with("bg"), Sense::click_and_drag());
@@ -213,6 +217,7 @@ fn tabbar(ui: &mut Ui, rect: Rect, st: &mut AppState, s: &mut State, out: &mut V
     }
 
     let caption_left = caption_buttons(ui, rect, base, maximized);
+    let rect = rect.with_min_y(rect.top() + gap);
 
     const PLUS_W: f32 = 44.0;
     /// 分頁再多也保留一小塊可以拖曳視窗的空白
@@ -290,7 +295,7 @@ fn tabbar(ui: &mut Ui, rect: Rect, st: &mut AppState, s: &mut State, out: &mut V
         if active {
             tab_shape(&painter, r);
         } else if hovered[i] {
-            painter.rect_filled(r.shrink2(vec2(2.0, 3.0)), 4.0, theme::HOVER);
+            painter.rect_filled(r.shrink2(vec2(2.0, 3.0)), 4.0, theme::c().hover);
         }
         let icon_rect = Rect::from_min_size(pos2(r.left() + 8.0, r.top() + 8.0), vec2(16.0, 16.0));
         let key = t.location.icon();
@@ -303,7 +308,7 @@ fn tabbar(ui: &mut Ui, rect: Rect, st: &mut AppState, s: &mut State, out: &mut V
             let end = if show_close { close_rect.left() - 2.0 } else { r.right() - 8.0 };
             let text = Rect::from_min_max(pos2(r.left() + 34.0, r.top()), pos2(end, r.bottom()));
             let (font, color) =
-                if active { (theme::bold(12.0), theme::TEXT) } else { (theme::body(), theme::TEXT_DIM) };
+                if active { (theme::bold(12.0), theme::c().text) } else { (theme::body(), theme::c().text_dim) };
             text_clipped(&clipped, text, Align2::LEFT_CENTER, &title, font, color);
         }
 
@@ -321,7 +326,7 @@ fn tabbar(ui: &mut Ui, rect: Rect, st: &mut AppState, s: &mut State, out: &mut V
         }
         if show_close && close_rect.intersects(strip) {
             let c = hot(ui, close_rect.intersect(strip), id.with("close"), true, false);
-            glyph_at(&ui.new_child(clip_to(r, clip)), close_rect.center(), g::CLOSE, 10.0, theme::TEXT);
+            glyph_at(&ui.new_child(clip_to(r, clip)), close_rect.center(), g::CLOSE, 9.0, theme::c().text);
             if c.clicked() || c.middle_clicked() {
                 out.push(Action::CloseTab(i));
             }
@@ -334,7 +339,7 @@ fn tabbar(ui: &mut Ui, rect: Rect, st: &mut AppState, s: &mut State, out: &mut V
     for i in 0..n {
         let quiet = |k: usize| k != st.active && !hovered[k];
         if s.tab_grab.is_none() && quiet(i) && (i + 1 == n || quiet(i + 1)) {
-            painter.vline(lefts[i] + w - 0.5, (rect.top() + 9.0)..=(rect.top() + 23.0), Stroke::new(1.0, theme::LINE));
+            painter.vline(lefts[i] + w - 0.5, (rect.top() + 9.0)..=(rect.top() + 23.0), Stroke::new(1.0, theme::c().line));
         }
     }
 
@@ -342,7 +347,7 @@ fn tabbar(ui: &mut Ui, rect: Rect, st: &mut AppState, s: &mut State, out: &mut V
     if tip(hot(ui, plus, base.with("plus"), true, false), "新增分頁 (Ctrl+T)").clicked() {
         out.push(Action::NewTab(None));
     }
-    glyph_at(ui, plus.center() + vec2(0.0, 1.0), g::ADD, 12.0, theme::TEXT);
+    glyph_at(ui, plus.center() + vec2(0.0, 1.0), g::ADD, 12.0, theme::c().text);
 }
 
 fn clip_to(r: Rect, clip: Rect) -> egui::UiBuilder {
@@ -350,7 +355,7 @@ fn clip_to(r: Rect, clip: Rect) -> egui::UiBuilder {
 }
 
 fn tab_tooltip(t: &Tab) -> String {
-    t.location.path().map(|p| p.display().to_string()).unwrap_or_else(|| t.title())
+    t.location.full_path().map(|p| p.display().to_string()).unwrap_or_else(|| t.title())
 }
 
 /// 作用中分頁：上方圓角 8，底部向外的小弧線與導覽列相連。
@@ -359,12 +364,12 @@ fn tab_shape(p: &egui::Painter, r: Rect) {
     let top = CornerRadius { nw: 8, ne: 8, sw: 0, se: 0 };
     for (x, edge) in [(r.left() - F, r.left()), (r.right(), r.right() + F)] {
         let foot = Rect::from_min_max(pos2(x, r.bottom() - F), pos2(edge, r.bottom()));
-        p.rect_filled(foot, 0.0, theme::NAVBAR);
+        p.rect_filled(foot, 0.0, theme::c().navbar);
         let center = if edge == r.left() { foot.left_top() } else { foot.right_top() };
-        p.with_clip_rect(foot.intersect(p.clip_rect())).circle_filled(center, F, theme::TITLEBAR);
+        p.with_clip_rect(foot.intersect(p.clip_rect())).circle_filled(center, F, theme::c().titlebar);
     }
-    p.rect_filled(r, top, theme::NAVBAR);
-    p.hline((r.left() + 8.0)..=(r.right() - 8.0), r.top() + 0.5, Stroke::new(1.0, Color32::from_gray(0x27)));
+    p.rect_filled(r, top, theme::c().navbar);
+    p.hline((r.left() + 8.0)..=(r.right() - 8.0), r.top() + 0.5, Stroke::new(1.0, theme::c().tab_top));
 }
 
 fn tab_menu(resp: &Response, i: usize, st: &AppState, out: &mut Vec<Action>) {
@@ -405,22 +410,30 @@ fn caption_buttons(ui: &Ui, rect: Rect, base: Id, maximized: bool) -> f32 {
     ];
     let mut right = rect.right();
     for (name, glyph, text, cmd) in buttons {
-        let r = Rect::from_min_max(pos2(right - CAPTION_W, rect.top()), pos2(right, rect.top() + 29.0));
+        let r = Rect::from_min_max(pos2(right - CAPTION_W, rect.top()), pos2(right, rect.top() + if maximized { 29.0 } else { 32.0 }));
         right -= CAPTION_W;
         let resp = ui.interact(r, base.with(name), Sense::click());
-        if resp.hovered() {
-            let down = resp.is_pointer_button_down_on();
+        // 最大化按鈕交給系統判斷位置，Win11 才會顯示貼齊版面；滑鼠狀態也因此要問它
+        let hot = if name == "max" { window::max_button_state() } else { window::Hot::None };
+        if name == "max" {
+            let ppp = ctx.pixels_per_point();
+            window::set_max_button(Some([r.left(), r.top(), r.right(), r.bottom()].map(|v| (v * ppp).round() as i32)));
+        }
+        let hovered = resp.hovered() || hot != window::Hot::None;
+        if hovered {
+            let down = resp.is_pointer_button_down_on() || hot == window::Hot::Down;
             let c = match (name, down) {
-                ("close", false) => theme::CLOSE_RED,
-                ("close", true) => theme::CLOSE_RED.gamma_multiply(0.85),
-                (_, false) => Color32::from_white_alpha(16),
-                (_, true) => Color32::from_white_alpha(10),
+                ("close", false) => theme::c().close_red,
+                ("close", true) => theme::c().close_red.gamma_multiply(0.85),
+                (_, false) => theme::overlay(16),
+                (_, true) => theme::overlay(10),
             };
             ui.painter().rect_filled(r, 0.0, c);
         }
         // 截圖中最大化與關閉的圖比最小化高、偏左一個像素
         let nudge = if name == "min" { vec2(0.0, 0.0) } else { vec2(-1.0, -1.0) };
-        glyph_at(ui, r.center() + nudge, glyph, 10.0, theme::TEXT);
+        let color = if name == "close" && hovered { Color32::WHITE } else { theme::c().text };
+        glyph_at(ui, r.center() + nudge, glyph, 10.0, color);
         if tip(resp, text).clicked() {
             ctx.send_viewport_cmd(cmd);
         }
@@ -436,6 +449,7 @@ fn location_glyph(loc: &Location) -> &'static str {
         Location::Network => g::NETWORK,
         Location::Path(p) if p.to_string_lossy().starts_with(r"\\") => g::NETWORK,
         Location::ThisPc | Location::Path(_) => MONITOR,
+        Location::Zip { .. } => g::ZIP,
     }
 }
 
@@ -443,7 +457,7 @@ fn location_glyph(loc: &Location) -> &'static str {
 
 fn navbar(ui: &mut Ui, rect: Rect, st: &mut AppState, s: &mut State, out: &mut Vec<Action>) {
     let base = ui.scope_id().with("navbar");
-    ui.painter().rect_filled(rect, 0.0, theme::NAVBAR);
+    ui.painter().rect_filled(rect, 0.0, theme::c().navbar);
     let cy = rect.center().y;
     let button = |ui: &Ui, i: usize, name: &str, enabled: bool| {
         let r = Rect::from_center_size(pos2(rect.left() + 27.0 + 48.0 * i as f32, cy), vec2(40.0, 32.0));
@@ -451,7 +465,7 @@ fn navbar(ui: &mut Ui, rect: Rect, st: &mut AppState, s: &mut State, out: &mut V
         let on = popup_open(ui, id);
         (r.center(), hot(ui, r, id, enabled, on))
     };
-    let color = |on: bool| if on { theme::TEXT } else { Color32::from_gray(0x75) };
+    let color = |on: bool| if on { theme::c().text } else { theme::gray(0x75) };
 
     let t = st.tab();
     let searching = t.search_active.is_some();
@@ -486,7 +500,7 @@ fn navbar(ui: &mut Ui, rect: Rect, st: &mut AppState, s: &mut State, out: &mut V
     if loading {
         spinner(ui, c, 6.0);
     } else {
-        glyph_at(ui, c, g::REFRESH, 12.0, theme::TEXT);
+        glyph_at(ui, c, g::REFRESH, 12.0, theme::c().text);
     }
     if tip(resp, if loading { "載入中…" } else { "重新整理 (F5)" }).clicked() {
         out.push(Action::Refresh);
@@ -510,7 +524,7 @@ fn search_width(avail: f32) -> f32 {
 fn spinner(ui: &Ui, c: Pos2, r: f32) {
     let t = ui.input(|i| i.time) as f32 * 5.0;
     let pts = (0..=20).map(|i| c + egui::Vec2::angled(t + i as f32 / 20.0 * 4.2) * r).collect();
-    ui.painter().line(pts, Stroke::new(1.5, theme::ACCENT));
+    ui.painter().line(pts, Stroke::new(1.5, theme::c().accent));
     ui.ctx().request_repaint();
 }
 
@@ -541,6 +555,7 @@ fn location_or_folder_glyph(loc: &Location) -> &'static str {
     match loc {
         Location::Path(p) if p.parent().is_some() => g::FOLDER,
         Location::Path(_) => g::DRIVE,
+        Location::Zip { inner, .. } if !inner.as_os_str().is_empty() => g::FOLDER,
         l => location_glyph(l),
     }
 }
@@ -563,7 +578,7 @@ fn fit_crumbs(widths: &[f32], avail: f32, ellipsis: f32) -> usize {
 fn address(ui: &mut Ui, rect: Rect, base: Id, st: &mut AppState, s: &mut State, out: &mut Vec<Action>) {
     let (tab_id, loc) = (st.tab().id, st.tab().location.clone());
     let start_edit = |s: &mut State| {
-        let text = loc.path().map(|p| p.display().to_string()).unwrap_or_else(|| loc.title());
+        let text = loc.full_path().map(|p| p.display().to_string()).unwrap_or_else(|| loc.title());
         s.edit = Some(AddressEdit { text, tab: tab_id, loc: loc.clone(), fresh: true });
     };
     if std::mem::take(&mut st.focus_address) {
@@ -597,7 +612,7 @@ fn address(ui: &mut Ui, rect: Rect, base: Id, st: &mut AppState, s: &mut State, 
         start_edit(s);
         ui.ctx().request_repaint();
     }
-    glyph_at(ui, pos2(rect.left() + 21.0, rect.center().y + 1.0), location_glyph(&loc), 16.0, Color32::from_gray(0xd4));
+    glyph_at(ui, pos2(rect.left() + 21.0, rect.center().y + 1.0), location_glyph(&loc), 16.0, theme::gray(0xd4));
 
     const CHEV: f32 = 24.0;
     const GAP: f32 = 2.0;
@@ -621,7 +636,7 @@ fn address(ui: &mut Ui, rect: Rect, base: Id, st: &mut AppState, s: &mut State, 
         let r = slot(x, CHEV);
         let id = base.with("more");
         let resp = hot(ui, r, id, true, popup_open(ui, id));
-        glyph_at(ui, r.center(), g::MORE, 12.0, theme::TEXT);
+        glyph_at(ui, r.center(), g::MORE, 12.0, theme::c().text);
         menu::dropdown(&resp, 260.0, |ui| {
             for (name, l) in crumbs[..first].iter().rev() {
                 if menu::item(ui, Item::new(Pic::Glyph(location_or_folder_glyph(l)), name)).clicked() {
@@ -644,7 +659,7 @@ fn address(ui: &mut Ui, rect: Rect, base: Id, st: &mut AppState, s: &mut State, 
         let r = slot(x, w);
         let resp = hot(ui, r, base.with(("seg", i)), w > 8.0, false);
         // 14 點的中文字在行高內偏低，往上修正才和截圖一致
-        text_clipped(ui, r.shrink2(vec2(PAD, 0.0)).translate(vec2(0.0, -2.0)), Align2::LEFT_CENTER, name, font.clone(), theme::TEXT);
+        text_clipped(ui, r.shrink2(vec2(PAD, 0.0)).translate(vec2(0.0, -2.0)), Align2::LEFT_CENTER, name, font.clone(), theme::c().text);
         if resp.clicked() {
             out.push(Action::Navigate(l.clone()));
         } else if resp.middle_clicked() {
@@ -673,7 +688,7 @@ fn crumb_chevron(
     let open = popup_open(ui, id);
     let resp = hot(ui, rect, id, true, open);
     let glyph = if open { g::CHEVRON_DOWN } else { g::CHEVRON_RIGHT };
-    glyph_at(ui, rect.center() - vec2(1.0, 0.0), glyph, 10.0, theme::TEXT);
+    glyph_at(ui, rect.center() - vec2(1.0, 0.0), glyph, 10.0, theme::c().text);
     menu::dropdown(&resp, 260.0, |ui| {
         let nodes = match parent {
             None => Some(top_level(st)),
@@ -753,7 +768,7 @@ fn search(ui: &mut Ui, rect: Rect, base: Id, st: &mut AppState, s: &mut State, o
     let inner = Rect::from_min_max(pos2(rect.left() + 15.0, rect.top()), pos2(text_right, rect.bottom() - 4.0));
     if !has_text {
         let hint = format!("搜尋 {title}");
-        text_clipped(ui, inner, Align2::LEFT_CENTER, &hint, FontId::proportional(14.0), Color32::from_gray(0xcf));
+        text_clipped(ui, inner, Align2::LEFT_CENTER, &hint, FontId::proportional(14.0), theme::gray(0xcf));
     }
     let resp = line_edit(ui, inner, edit_id, &mut t.search_text, grab);
 
@@ -770,11 +785,11 @@ fn search(ui: &mut Ui, rect: Rect, base: Id, st: &mut AppState, s: &mut State, o
     }
     if has_text {
         let r = tip(hot(ui, clear_rect, base.with("clear"), true, false), "清除");
-        glyph_at(ui, clear_rect.center(), g::CLOSE, 10.0, theme::TEXT);
+        glyph_at(ui, clear_rect.center(), g::CLOSE, 10.0, theme::c().text);
         clear |= r.clicked();
     }
     let go = hot(ui, Rect::from_center_size(mag, vec2(26.0, 24.0)), base.with("go"), has_text, false);
-    glyph_at(ui, mag - vec2(0.5, 0.5), g::SEARCH, 12.6, theme::TEXT);
+    glyph_at(ui, mag - vec2(0.5, 0.5), g::SEARCH, 12.6, theme::c().text);
 
     if clear {
         t.search_text.clear();
@@ -835,6 +850,8 @@ struct Can {
     arrange: bool,
     select: bool,
     archive: Option<std::path::PathBuf>,
+    /// 不在 ZIP 裡
+    real: bool,
 }
 
 fn capabilities(st: &AppState) -> Can {
@@ -849,18 +866,21 @@ fn capabilities(st: &AppState) -> Can {
     let one = if sel.len() == 1 { sel.iter().next() } else { None };
     let is_dir = |p: &Path| t.entries.iter().any(|e| e.path == p && e.is_dir());
     let write = !searching && t.location.path().is_some();
+    let zip = if let Location::Zip { file, .. } = &t.location { Some(file) } else { None };
+    let real = zip.is_none();
     Can {
         write,
-        cut: some && !drives && !on_quick,
+        cut: some && !drives && !on_quick && real,
         copy: some && !drives,
         paste: write && st.can_paste,
-        rename: some && !drives && !home,
+        rename: some && !drives && !home && real,
         // 資料夾不能分享；選很多時不逐一檢查
-        share: some && !drives && !on_quick && (sel.len() > 64 || !sel.iter().any(|p| is_dir(p))),
-        delete: some && !drives && !on_quick,
+        share: some && real && !drives && !on_quick && (sel.len() > 64 || !sel.iter().any(|p| is_dir(p))),
+        delete: some && !drives && !on_quick && real,
         arrange: !home && !drives,
         select: !t.visible.is_empty(),
-        archive: one.filter(|p| is_zip(p) && !is_dir(p)).cloned(),
+        archive: zip.or(one.filter(|p| is_zip(p) && !is_dir(p))).cloned(),
+        real,
     }
 }
 
@@ -874,7 +894,7 @@ const EXTRACT: &str = "全部解壓縮";
 
 fn cmdbar(ui: &mut Ui, rect: Rect, st: &mut AppState, out: &mut Vec<Action>) {
     let base = ui.scope_id().with("cmdbar");
-    let line = Stroke::new(1.0, theme::LINE);
+    let line = Stroke::new(1.0, theme::c().line);
     ui.painter().hline(rect.x_range(), rect.top() + 0.5, line);
     ui.painter().hline(rect.x_range(), rect.bottom() - 0.5, line);
 
@@ -892,7 +912,7 @@ fn cmdbar(ui: &mut Ui, rect: Rect, st: &mut AppState, out: &mut Vec<Action>) {
     let cy = rect.top() + 25.0;
     let mut x = rect.left() + 9.0;
     let sep = |ui: &Ui, x: f32| {
-        ui.painter().vline(x + 0.5, (rect.top() + 9.0)..=(rect.top() + 41.0), Stroke::new(1.0, SEPARATOR));
+        ui.painter().vline(x + 0.5, (rect.top() + 9.0)..=(rect.top() + 41.0), Stroke::new(1.0, theme::c().separator));
     };
     // 「圖示 文字 ⌄」，寬度回傳給版面
     let drop = |ui: &Ui, x: &mut f32, name: &str, icon: pic::Vec16, enabled: bool| {
@@ -903,10 +923,10 @@ fn cmdbar(ui: &mut Ui, rect: Rect, st: &mut AppState, out: &mut Vec<Action>) {
         let resp = hot(ui, r, id, enabled, popup_open(ui, id));
         pic::draw(ui.painter(), pos2(r.left() + 7.0, cy - 10.0), icon, enabled);
         if d == Density::Full {
-            let c = if enabled { theme::TEXT } else { theme::TEXT_DISABLED };
+            let c = if enabled { theme::c().text } else { theme::c().text_disabled };
             ui.painter().text(pos2(r.left() + 33.0, cy), Align2::LEFT_CENTER, name, theme::body(), c);
         }
-        let c = Color32::from_gray(if enabled { 0xf0 } else { 0x86 });
+        let c = theme::gray(if enabled { 0xf0 } else { 0x86 });
         glyph_at(ui, pos2(r.right() - 14.5, cy), g::CHEVRON_DOWN, 8.0, c);
         if d == Density::Full { resp } else { tip(resp, name) }
     };
@@ -940,7 +960,7 @@ fn cmdbar(ui: &mut Ui, rect: Rect, st: &mut AppState, out: &mut Vec<Action>) {
     x += 9.0;
     let resp = drop(ui, &mut x, "篩選", pic::Vec16::Filter, true);
     if !st.tab().filter.is_empty() {
-        ui.painter().circle_filled(pos2(resp.rect.left() + 25.0, cy - 7.0), 3.0, theme::ACCENT);
+        ui.painter().circle_filled(pos2(resp.rect.left() + 25.0, cy - 7.0), 3.0, theme::c().accent);
     }
     menu::dropdown(&resp, 220.0, |ui| filter_menu(ui, st.tab(), out));
     x += 6.0;
@@ -954,9 +974,9 @@ fn cmdbar(ui: &mut Ui, rect: Rect, st: &mut AppState, out: &mut Vec<Action>) {
         let w = if with_text { extract_w - 14.0 } else { 40.0 };
         let r = Rect::from_min_size(pos2(x, cy - 16.0), vec2(w, 32.0));
         let resp = hot(ui, r, base.with("extract"), true, false);
-        glyph_at(ui, pos2(r.left() + 18.0, cy), g::ZIP, 16.0, Color32::from_gray(0xe0));
+        glyph_at(ui, pos2(r.left() + 18.0, cy), g::ZIP, 16.0, theme::gray(0xe0));
         if with_text {
-            ui.painter().text(pos2(r.left() + 33.0, cy), Align2::LEFT_CENTER, EXTRACT, theme::body(), theme::TEXT);
+            ui.painter().text(pos2(r.left() + 33.0, cy), Align2::LEFT_CENTER, EXTRACT, theme::body(), theme::c().text);
         }
         if tip(resp, if with_text { "" } else { EXTRACT }).clicked() {
             out.push(Action::Extract(zip.clone()));
@@ -971,7 +991,7 @@ fn cmdbar(ui: &mut Ui, rect: Rect, st: &mut AppState, out: &mut Vec<Action>) {
     let resp = hot(ui, r, id, true, popup_open(ui, id));
     // 三個點逐一對齊像素，字型的點在小尺寸會糊掉
     for dx in [-6.5, 0.0, 6.5] {
-        ui.painter().rect_filled(Rect::from_center_size(pos2(r.center().x - 0.5 + dx, cy + 0.5), vec2(3.0, 3.0)), 1.0, theme::TEXT);
+        ui.painter().rect_filled(Rect::from_center_size(pos2(r.center().x - 0.5 + dx, cy + 0.5), vec2(3.0, 3.0)), 1.0, theme::c().text);
     }
     menu::dropdown(&tip(resp, "查看更多"), 260.0, |ui| more_menu(ui, st, &can, d == Density::Compact, out));
 
@@ -981,7 +1001,7 @@ fn cmdbar(ui: &mut Ui, rect: Rect, st: &mut AppState, out: &mut Vec<Action>) {
     let icon_x = if d == Density::Full { r.left() + 7.0 } else { r.left() + 10.0 };
     pic::draw(ui.painter(), pos2(icon_x, cy - 10.0), pic::Vec16::Details, true);
     if d == Density::Full {
-        ui.painter().text(pos2(r.left() + 33.0, cy), Align2::LEFT_CENTER, "詳細資料", theme::body(), theme::TEXT);
+        ui.painter().text(pos2(r.left() + 33.0, cy), Align2::LEFT_CENTER, "詳細資料", theme::body(), theme::c().text);
     }
     if tip(resp, "顯示或隱藏詳細資料窗格 (Alt+P)").clicked() {
         out.push(Action::ToggleDetailsPane);
@@ -1126,7 +1146,7 @@ fn more_menu(ui: &mut Ui, st: &AppState, can: &Can, compact: bool, out: &mut Vec
     menu::separator(ui);
     // 沒有選取時顯示目前資料夾的內容
     let here = t.location.path().map(Path::to_path_buf);
-    let enabled = some || here.is_some();
+    let enabled = can.real && (some || here.is_some());
     let item = Item::new(Pic::Glyph(g::PROPERTIES), "內容").keys("Alt+Enter").enabled(enabled);
     if menu::item(ui, item).clicked() {
         out.push(Action::Properties(if some { t.selected_paths() } else { here.into_iter().collect() }));
@@ -1137,11 +1157,12 @@ fn more_menu(ui: &mut Ui, st: &AppState, can: &Can, compact: bool, out: &mut Vec
 // ───────────── 狀態列 ─────────────
 
 pub fn show_status(ui: &mut Ui, st: &mut AppState, out: &mut Vec<Action>) {
+    let gap = if is_flush(ui.ctx()) { 0.0 } else { theme::STATUS_GAP };
     egui::Panel::bottom("status")
-        .exact_size(theme::STATUS_H)
+        .exact_size(theme::STATUS_H + gap)
         .resizable(false)
         .show_separator_line(false)
-        .frame(Frame::NONE.fill(theme::STATUS))
+        .frame(Frame::NONE.fill(theme::c().status))
         .show(ui, |ui| status(ui, st, out));
 }
 
@@ -1149,7 +1170,7 @@ fn status(ui: &mut Ui, st: &mut AppState, out: &mut Vec<Action>) {
     let rect = ui.max_rect();
     let base = ui.scope_id().with("status");
     let cy = rect.top() + 10.5;
-    let color = Color32::from_gray(0xde);
+    let color = theme::gray(0xde);
     let t = st.tab();
     let searching = t.search_active.is_some();
     let count = match t.location {
@@ -1171,17 +1192,30 @@ fn status(ui: &mut Ui, st: &mut AppState, out: &mut Vec<Action>) {
         parts.push(if searching { "正在搜尋…".into() } else { "載入中…".into() });
     }
 
+    let view = t.view;
     // 右側兩顆切換檢視的小鈕；常用與本機頁沒有檢視模式可切換，但設定仍會套用到之後的資料夾
     let mut right = rect.right() - 4.0;
     for (v, pic) in [(ViewMode::Large, ViewMode::Large), (ViewMode::Details, ViewMode::Details)] {
-        let r = Rect::from_min_max(pos2(right - 24.0, rect.top() + 1.0), pos2(right, rect.bottom() - 1.0));
+        let r = status_button(rect, right);
         right -= 26.0;
-        let on = t.view == v;
+        let on = view == v;
         let resp = hot(ui, r, base.with(v.label()), true, on);
         pic::draw_view(ui.painter(), r.center() - vec2(8.0, 8.0), pic);
         if tip(resp, v.label()).clicked() {
             out.push(Action::SetView(v));
         }
+    }
+
+    // 插件：齒輪在檢視鈕左邊，再過去是暫存籃
+    let r = status_button(rect, right);
+    right -= 26.0;
+    let id = base.with("plugins");
+    let resp = hot(ui, r, id, true, popup_open(ui, id));
+    glyph_at(ui, r.center(), g::GEAR, 14.0, theme::gray(0xe0));
+    menu::dropdown(&resp, 372.0, |ui| plugin_menu(ui, st, out));
+    tip(resp, "插件");
+    if st.settings.plugins.on(Plugin::Shelf) {
+        right = shelf_button(ui, rect, right, base.with("shelf"), st, out);
     }
 
     let mut x = rect.left() + 14.0;
@@ -1192,8 +1226,127 @@ fn status(ui: &mut Ui, st: &mut AppState, out: &mut Vec<Action>) {
         }
         let r = Rect::from_min_max(pos2(x, cy - 10.0), pos2(x + avail, cy + 10.0));
         x += text_clipped(ui, r, Align2::LEFT_CENTER, &p, theme::body(), color).round() + 11.0;
-        ui.painter().vline(x + 0.5, (cy - 4.5)..=(cy + 7.5), Stroke::new(1.0, Color32::from_gray(0xf7)));
+        ui.painter().vline(x + 0.5, (cy - 4.5)..=(cy + 7.5), Stroke::new(1.0, theme::gray(0xf7)));
         x += 12.0;
+    }
+}
+
+/// 狀態列上右緣在 `right` 的 24x22 按鈕
+fn status_button(bar: Rect, right: f32) -> Rect {
+    Rect::from_min_size(pos2(right - 24.0, bar.top() + 1.0), vec2(24.0, 22.0))
+}
+
+/// 齒輪選單：每個插件一列，按一下切換，有視窗的可以直接打開。
+fn plugin_menu(ui: &mut Ui, st: &AppState, out: &mut Vec<Action>) {
+    let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), 38.0), Sense::hover());
+    ui.painter().text(pos2(r.left() + 10.0, r.center().y), Align2::LEFT_CENTER, "插件", theme::bold(14.0), theme::c().text);
+    for p in Plugin::ALL {
+        let on = st.settings.plugins.on(p);
+        let (r, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 50.0), Sense::click());
+        if !ui.is_rect_visible(r) {
+            continue;
+        }
+        if resp.hovered() || resp.has_focus() {
+            ui.painter().rect_filled(r.shrink2(vec2(0.0, 1.0)), 4.0, theme::overlay(12));
+        }
+        let color = if on { theme::c().text } else { theme::c().text_dim };
+        glyph_at(ui, pos2(r.left() + 22.0, r.center().y), p.glyph(), 16.0, color);
+        switch(ui, pos2(r.right() - 32.0, r.center().y), on);
+        let mut right = r.right() - 64.0;
+        if let Some(t) = p.tool().filter(|_| on) {
+            let b = Rect::from_min_max(pos2(right - 46.0, r.center().y - 13.0), pos2(right, r.center().y + 13.0));
+            right = b.left() - 8.0;
+            let resp = ui.interact(b, resp.id.with("open"), Sense::click());
+            let fill = if resp.hovered() { theme::c().pill_hover } else { theme::c().pill };
+            ui.painter().rect_filled(b, 4.0, fill);
+            ui.painter().rect_stroke(b, 4.0, Stroke::new(1.0, theme::c().menu_line), egui::StrokeKind::Inside);
+            ui.painter().text(b.center(), Align2::CENTER_CENTER, "開啟", theme::body(), theme::c().text);
+            if resp.clicked() {
+                out.push(Action::OpenTool(t));
+                ui.close();
+            }
+        }
+        let text = |dy: f32| {
+            Rect::from_center_size(pos2(0.0, r.center().y + dy), vec2(0.0, 18.0)).with_min_x(r.left() + 46.0).with_max_x(right)
+        };
+        text_clipped(ui, text(-9.0), Align2::LEFT_CENTER, p.name(), theme::bold(12.0), color);
+        text_clipped(ui, text(9.0), Align2::LEFT_CENTER, p.about(), theme::small(), theme::c().text_dim);
+        if resp.on_hover_text(p.about()).clicked() {
+            out.push(Action::TogglePlugin(p));
+        }
+    }
+    ui.add_space(6.0);
+}
+
+/// Windows 11 的切換開關
+fn switch(ui: &Ui, center: Pos2, on: bool) {
+    let r = Rect::from_center_size(center, vec2(40.0, 20.0));
+    let p = ui.painter();
+    if on {
+        p.rect_filled(r, 10.0, theme::c().accent);
+        p.circle_filled(pos2(r.right() - 10.0, center.y), 6.0, theme::c().on_accent);
+    } else {
+        p.rect_stroke(r, 10.0, Stroke::new(1.0, theme::c().text_dim), egui::StrokeKind::Inside);
+        p.circle_filled(pos2(r.left() + 10.0, center.y), 5.0, theme::c().text_dim);
+    }
+}
+
+/// 暫存籃：可以把檔案拖到按鈕上，按下去看內容。回傳左緣。
+fn shelf_button(ui: &Ui, bar: Rect, right: f32, id: Id, st: &mut AppState, out: &mut Vec<Action>) -> f32 {
+    let n = st.shelf.len();
+    let label = if n > 0 { thousands(n) } else { String::new() };
+    let extra = if n > 0 { text_width(ui, &label, theme::small()) + 5.0 } else { 0.0 };
+    let mut r = status_button(bar, right);
+    r.min.x -= extra;
+    let resp = hot(ui, r, id, true, popup_open(ui, id));
+    let c = theme::gray(0xe0);
+    glyph_at(ui, pos2(r.left() + 12.0, r.center().y), g::SHELF, 14.0, if n > 0 { theme::c().accent } else { c });
+    if n > 0 {
+        ui.painter().text(pos2(r.left() + 22.0, r.center().y), Align2::LEFT_CENTER, &label, theme::small(), c);
+    }
+    if resp.dnd_hover_payload::<Vec<std::path::PathBuf>>().is_some() {
+        ui.painter().rect_stroke(r, 4.0, Stroke::new(1.0, theme::c().accent), egui::StrokeKind::Inside);
+        // 只是記下來，來源不會變
+        crate::backend::drop::offer(true);
+        if let Some(p) = resp.dnd_release_payload::<Vec<std::path::PathBuf>>() {
+            out.push(Action::ShelfAdd(p.to_vec()));
+        }
+    }
+    menu::dropdown(&resp, 320.0, |ui| shelf_menu(ui, st, out));
+    tip(resp, "暫存籃：把檔案拖到這裡，或在檔案上按右鍵加入");
+    r.left() - 2.0
+}
+
+fn shelf_menu(ui: &mut Ui, st: &mut AppState, out: &mut Vec<Action>) {
+    if st.shelf.is_empty() {
+        menu::note(ui, "暫存籃是空的。把檔案拖到這裡收集起來。");
+        return;
+    }
+    let here = st.tab().search_active.is_none() && st.tab().location.path().is_some();
+    let mut row = |ui: &mut Ui, pic, text: &str, on: bool, a: Action| {
+        if menu::item(ui, Item::new(pic, text).enabled(on)).clicked() {
+            out.push(a);
+            ui.close();
+        }
+    };
+    row(ui, Pic::Glyph(g::COPY), "全部複製到這個資料夾", here, Action::ShelfPut { copy: true });
+    row(ui, Pic::Glyph(g::CUT), "全部移動到這個資料夾", here, Action::ShelfPut { copy: false });
+    row(ui, Pic::Glyph(g::DELETE), "清空暫存籃（檔案不會被刪除）", true, Action::ShelfClear);
+    menu::separator(ui);
+    let px = (16.0 * ui.ctx().pixels_per_point()).round() as u32;
+    let max = 200;
+    for p in st.shelf.iter().take(max) {
+        // 圖示由副檔名決定就好，不為了這份清單去讀磁碟
+        let ext = p.extension().map(|e| e.to_string_lossy().to_lowercase());
+        let tex = st.icons.get(&ext.map_or(IconKey::Folder, IconKey::Ext), px);
+        let name = p.file_name().map_or_else(|| p.display().to_string(), |n| n.to_string_lossy().into_owned());
+        let resp = menu::item(ui, Item::new(Pic::Tex(tex, g::FILE), &name).keys("移除"));
+        if resp.on_hover_text(p.display().to_string()).clicked() {
+            out.push(Action::ShelfRemove(p.clone()));
+        }
+    }
+    if st.shelf.len() > max {
+        menu::note(ui, &format!("…還有 {} 個", st.shelf.len() - max));
     }
 }
 
@@ -1245,11 +1398,6 @@ fn selected_size(ctx: &Context, t: &Tab) -> Option<String> {
 pub mod pic {
     use super::*;
 
-    const GRAY: Color32 = Color32::from_rgb(0xe0, 0xdf, 0xdf);
-    const GRAY_OFF: Color32 = Color32::from_rgb(0x61, 0x60, 0x60);
-    const BLUE: Color32 = Color32::from_rgb(0x4c, 0xc2, 0xff);
-    const BLUE_OFF: Color32 = Color32::from_rgb(0x2b, 0x56, 0x6c);
-
     /// 選單項目左邊的圖。
     pub enum Pic {
         None,
@@ -1277,7 +1425,7 @@ pub mod pic {
 
     /// `o` 是 20x20 畫布的左上角，座標直接取自截圖的像素。
     pub fn draw(p: &egui::Painter, o: Pos2, icon: Vec16, enabled: bool) {
-        let (gray, blue) = if enabled { (GRAY, BLUE) } else { (GRAY_OFF, BLUE_OFF) };
+        let (gray, blue) = if enabled { theme::c().icon } else { theme::c().icon_off };
         let (gray, blue) = (Stroke::new(1.0, gray), Stroke::new(1.0, blue));
         let at = |&(x, y): &(f32, f32)| o + vec2(x, y);
         let line = |s: Stroke, pts: &[(f32, f32)]| {
@@ -1371,7 +1519,7 @@ pub mod pic {
 
     /// 八種檢視的 16x16 示意圖；`o` 是左上角。
     pub fn draw_view(p: &egui::Painter, o: Pos2, v: ViewMode) {
-        let s = Stroke::new(1.0, GRAY);
+        let s = Stroke::new(1.0, theme::c().icon.0);
         let boxed = |x: f32, y: f32, w: f32, h: f32| {
             let r = Rect::from_min_size(o + vec2(x + 0.5, y + 0.5), vec2(w - 1.0, h - 1.0));
             p.rect_stroke(r, 1.2, s, egui::StrokeKind::Middle);
@@ -1495,6 +1643,8 @@ pub mod menu {
         ui.spacing_mut().item_spacing.y = 0.0;
         // 視窗太矮時整個選單可以捲動，不會有項目落在畫面外
         let max_h = (ui.ctx().content_rect().height() - 20.0).max(ROW_H);
+        // egui 的彈出視窗預設最高只有 400
+        ui.set_max_height(max_h);
         egui::ScrollArea::vertical().max_height(max_h).auto_shrink([false, true]).show(ui, content);
     }
 
@@ -1512,10 +1662,10 @@ pub mod menu {
             && MenuState::from_ui(ui, |s, _| s.open_item == Some(SubMenu::id_from_widget_id(resp.id)));
         if it.enabled && (resp.hovered() || resp.has_focus() || open) {
             let a = if resp.is_pointer_button_down_on() { 10 } else { 16 };
-            ui.painter().rect_filled(r.shrink2(vec2(0.0, 1.0)), 4.0, Color32::from_white_alpha(a));
+            ui.painter().rect_filled(r.shrink2(vec2(0.0, 1.0)), 4.0, theme::overlay(a));
         }
         let cy = r.center().y;
-        let color = if it.enabled { theme::TEXT } else { theme::TEXT_DISABLED };
+        let color = if it.enabled { theme::c().text } else { theme::c().text_disabled };
         let mut x = r.left() + 6.0;
         match it.mark {
             Mark::None => {}
@@ -1548,7 +1698,7 @@ pub mod menu {
             right -= 16.0;
         }
         if !it.keys.is_empty() {
-            let c = Color32::from_gray(if it.enabled { 0x9d } else { 0x5a });
+            let c = theme::gray(if it.enabled { 0x9d } else { 0x5a });
             let w = text_width(ui, it.keys, theme::small());
             ui.painter().text(pos2(right, cy), Align2::RIGHT_CENTER, it.keys, theme::small(), c);
             right -= w + 12.0;
@@ -1575,7 +1725,7 @@ pub mod menu {
 
     pub fn separator(ui: &mut Ui) {
         let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), 7.0), Sense::hover());
-        ui.painter().hline(r.expand2(vec2(4.0, 0.0)).x_range(), r.center().y, Stroke::new(1.0, theme::MENU_LINE));
+        ui.painter().hline(r.expand2(vec2(4.0, 0.0)).x_range(), r.center().y, Stroke::new(1.0, theme::c().menu_line));
     }
 }
 

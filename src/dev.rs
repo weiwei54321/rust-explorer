@@ -8,6 +8,8 @@
 //!   ctrlclick x,y   shiftclick x,y
 //!   key [Ctrl+][Shift+][Alt+]<egui 鍵名>   text <字串>   shot <檔案.png>   print（印出分頁狀態）
 //!   idle <ms>（停止主動重繪，回報這段時間畫了幾個 frame；接近 0 才正常）
+//!   theme <light|dark>   extdrag x,y <檔案>（模擬從其他程式拖進來）   extdrop x,y <檔案>   extleave
+//!   hit x,y（印出系統認為那裡是視窗的哪個部位）   where（印出視窗位置）
 //! 跑完自動結束；總時間上限 60 秒。
 
 use std::collections::VecDeque;
@@ -17,6 +19,7 @@ use eframe::egui::{
     self, Event, Key, Modifiers, MouseWheelUnit, PointerButton, Pos2, Vec2, ViewportCommand, pos2, vec2,
 };
 
+use crate::backend::{drop, window};
 use crate::model::{Action, AppState, Location, ViewMode};
 
 pub struct DevScript {
@@ -37,6 +40,10 @@ enum Step {
     Shot(String),
     Print,
     Idle(u64),
+    Theme(bool),
+    Ext(Option<drop::Drag>),
+    Hit(i32, i32),
+    Where,
 }
 
 fn xy(s: &str) -> Pos2 {
@@ -141,6 +148,17 @@ impl DevScript {
             "sleep" => out.push_back(Step::Sleep(arg.parse().unwrap())),
             "shot" => out.push_back(Step::Shot(arg.into())),
             "idle" => out.push_back(Step::Idle(arg.parse().unwrap())),
+            "theme" => out.push_back(Step::Theme(arg == "light")),
+            "hit" => out.push_back(Step::Hit(xy(arg).x as i32, xy(arg).y as i32)),
+            "where" => out.push_back(Step::Where),
+            "extleave" => out.push_back(Step::Ext(None)),
+            "extdrag" | "extdrop" => {
+                let (at, file) = arg.split_once(' ').expect("extdrag x,y <檔案>");
+                let pos = (xy(at).x as i32, xy(at).y as i32);
+                let d = drop::Drag { paths: vec![file.into()], pos, ctrl: false, shift: false, dropped: op == "extdrop" };
+                out.push_back(Step::Ext(Some(d)));
+                out.push_back(Step::Sleep(150));
+            }
             "print" => out.push_back(Step::Print),
             "nav" => out.push_back(Step::Act(Action::Navigate(match arg {
                 "home" => Location::Home,
@@ -219,11 +237,21 @@ impl DevScript {
                     })));
                     self.sleep_until = Some(Instant::now() + Duration::from_millis(60));
                 }
+                Step::Theme(light) => {
+                    crate::theme::apply(ctx, light);
+                    window::style(st.hwnd, light);
+                }
+                Step::Ext(d) => drop::simulate(d),
+                Step::Hit(x, y) => println!("hit {x},{y} = {}", window::hit_test(st.hwnd, x, y)),
+                Step::Where => println!("where {:?}", window::placement(st.hwnd)),
                 Step::Idle(ms) => self.idle = Some((Instant::now() + Duration::from_millis(ms), 0)),
                 Step::Print => {
                     let t = st.tab();
                     println!(
-                        "tab={}/{} loc={:?} visible={} selected={:?} view={:?} sort={:?}/{} group={:?} search={:?} rename={:?} menu={} loading={} error={:?} toasts={:?}",
+                        "preview={} tool={} shelf={} tab={}/{} loc={:?} visible={} selected={:?} view={:?} sort={:?}/{} group={:?} search={:?} rename={:?} menu={} loading={} error={:?} toasts={:?}",
+                        st.preview.is_some(),
+                        st.tool.is_some(),
+                        st.shelf.len(),
                         st.active,
                         st.tabs.len(),
                         t.location,

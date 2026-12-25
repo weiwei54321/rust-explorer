@@ -21,7 +21,9 @@ use windows::Win32::UI::Shell::*;
 use windows::Win32::UI::WindowsAndMessaging::*;
 use windows::core::{HRESULT, HSTRING, Interface, PCSTR, PCWSTR, PWSTR, Result as WinResult, w};
 
-use archive::{compress_job, extract_job};
+use archive::{compress_job, extract_items_job, extract_job};
+pub(super) use archive::{from_acp, mark_of_the_web};
+pub(super) use clip::parse_hdrop;
 use sink::SINK_VTBL;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -34,6 +36,8 @@ pub enum OpKind {
     NewFile,
     Compress,
     Extract,
+    /// 只解出 ZIP 裡選取的項目
+    ExtractItems,
     Undo,
     Redo,
 }
@@ -109,6 +113,8 @@ pub struct Ops {
     history_queue: VecDeque<OpKind>,
     /// 進行中的一般操作數（不含復原／重做）
     running: usize,
+    /// 改了位置的項目，讓標籤之類依路徑記錄的東西能跟著更新
+    moved: Vec<(PathBuf, PathBuf)>,
 }
 
 impl Ops {
@@ -125,6 +131,7 @@ impl Ops {
             history_busy: false,
             history_queue: VecDeque::new(),
             running: 0,
+            moved: vec![],
         }
     }
     /// 系統對話框（進度、衝突、確認）的擁有者視窗
@@ -137,6 +144,15 @@ impl Ops {
             if !matches!(kind, OpKind::Undo | OpKind::Redo) {
                 self.running = self.running.saturating_sub(1);
             }
+            let mut moved: Vec<_> = job
+                .steps
+                .iter()
+                .filter_map(|s| match s {
+                    Step::Moved { from, to } => Some((from.clone(), to.clone())),
+                    _ => None,
+                })
+                .collect();
+            self.moved.append(&mut moved);
             match kind {
                 OpKind::Undo | OpKind::Redo => {
                     self.history_busy = false;
@@ -161,6 +177,11 @@ impl Ops {
             self.start_history(kind);
         }
         out
+    }
+
+    /// 上次呼叫之後搬過或改過名的項目，依發生順序
+    pub fn take_moved(&mut self) -> Vec<(PathBuf, PathBuf)> {
+        std::mem::take(&mut self.moved)
     }
 
     /// 還有檔案操作在進行（關閉視窗前可用來提醒使用者）
@@ -201,6 +222,10 @@ impl Ops {
     pub fn rename(&mut self, path: PathBuf, new_name: String) {
         self.spawn(OpKind::Rename, move |env, _| rename_job(env, path, new_name));
     }
+    /// 一次改很多個名稱；整批算一個復原步驟
+    pub fn rename_many(&mut self, items: Vec<(PathBuf, String)>) {
+        self.spawn(OpKind::Rename, move |env, _| rename_many_job(env, items));
+    }
     pub fn new_folder(&mut self, dir: PathBuf) {
         self.spawn(OpKind::NewFolder, move |env, _| new_job(env, dir, true));
     }
@@ -214,6 +239,10 @@ impl Ops {
     /// 解壓縮到同名資料夾
     pub fn extract(&mut self, zip: PathBuf) {
         self.spawn(OpKind::Extract, move |_, sh| extract_job(sh, zip));
+    }
+    /// 把 ZIP 裡選取的項目（假路徑）解到 `dest`
+    pub fn extract_items(&mut self, zip: PathBuf, items: Vec<PathBuf>, dest: PathBuf) {
+        self.spawn(OpKind::ExtractItems, move |_, sh| extract_items_job(sh, zip, items, dest));
     }
     /// 一般操作進行中時，堆疊頂端還是更早的操作；這時復原會動到使用者沒想到的檔案。
     pub fn history_ready(&self) -> bool {
@@ -420,7 +449,7 @@ fn hr_message(hr: HRESULT) -> String {
     s.to_owned()
 }
 
-fn io_message(e: &std::io::Error) -> String {
+pub fn io_message(e: &std::io::Error) -> String {
     match e.raw_os_error() {
         Some(c) => hr_message(from_win32(c as u32)),
         None => e.to_string(),
@@ -867,6 +896,106 @@ fn rename_job(env: Env, path: PathBuf, name: String) -> JobOut {
     JobOut { event: log.event(kind, created, any), steps, leftover: vec![] }
 }
 
+/// 新名稱可能正好是另一個項目目前的名稱（1→2、2→3），這些要先改成暫時的名稱再改到定位。
+fn rename_many_job(env: Env, items: Vec<(PathBuf, String)>) -> JobOut {
+    let kind = OpKind::Rename;
+    let mut plan: Vec<(PathBuf, PathBuf)> = vec![];
+    let mut seen = HashSet::new();
+    let sources: HashSet<String> = items.iter().map(|(p, _)| key(p)).collect();
+    for (p, name) in items {
+        if let Some(m) = bad_name(&name) {
+            return JobOut::failed(kind, format!("「{name}」{m}"));
+        }
+        let Some(to) = p.parent().map(|d| d.join(&name)) else { continue };
+        if to == p {
+            // 不必改，但位置仍然有人佔著
+            seen.insert(key(&to));
+            continue;
+        }
+        if !seen.insert(key(&to)) {
+            return JobOut::failed(kind, format!("有兩個以上的項目會叫做「{name}」"));
+        }
+        if exists(&to) && !sources.contains(&key(&to)) {
+            return JobOut::failed(kind, format!("已經有名為「{name}」的項目"));
+        }
+        plan.push((p, to));
+    }
+    let mut steps: Record = vec![];
+    let mut event = None;
+    let mut batch = |list: &[(PathBuf, PathBuf)], steps: &mut Record| -> Vec<PathBuf> {
+        if list.is_empty() {
+            return vec![];
+        }
+        let mut guard = Guard::default();
+        let acts: Vec<Act> = list
+            .iter()
+            .map(|(from, to)| {
+                if key(from) != key(to) {
+                    guard.no_overwrite.insert(key(from), to.clone());
+                }
+                Act::Rename { src: from.clone(), name: file_name(to) }
+            })
+            .collect();
+        let log = perform(env, FILEOPERATION_FLAGS(0), guard, &acts);
+        let mut done = vec![];
+        for (from, _) in list {
+            if let (Some(d), Some(new)) = (from.parent(), log.new_path(from)) {
+                let new = in_dir(d, new);
+                steps.push(Step::Moved { from: from.clone(), to: new.clone() });
+                done.push(new);
+            }
+        }
+        if done.len() < list.len() && event.is_none() {
+            event = Some(log.event(kind, vec![], false));
+        }
+        done
+    };
+    let targets: HashSet<String> = plan.iter().map(|(_, to)| key(to)).collect();
+    let (mut first, mut second) = (vec![], vec![]);
+    let mut n = 0;
+    for (from, to) in plan {
+        // 只改大小寫的不算擋到別人
+        if targets.contains(&key(&from)) && key(&from) != key(&to) {
+            let tmp = loop {
+                n += 1;
+                let t = from.with_file_name(format!("~rename-{}-{n}", std::process::id()));
+                if !exists(&t) {
+                    break t;
+                }
+            };
+            first.push((from, tmp.clone()));
+            second.push((tmp, to));
+        } else {
+            second.push((from, to));
+        }
+    }
+    let parked = batch(&first, &mut steps);
+    let created = if parked.len() == first.len() { batch(&second, &mut steps) } else { vec![] };
+    if event.is_some() && !first.is_empty() {
+        // 名稱互相接續時不能只做一半，否則會留下暫時的名稱：全部改回去
+        let mut back = Inverted::default();
+        invert_moved(env, kind, steps.drain(..).rev().collect(), &mut back);
+        // 改不回去的（例如檔案正在使用）仍可由使用者復原
+        back.leftover.reverse();
+        steps = back.leftover;
+    }
+    let event = event.unwrap_or(OpEvent::Done { kind, created });
+    JobOut { event, steps, leftover: vec![] }
+}
+
+/// 不能當成檔名的原因
+pub fn bad_name(name: &str) -> Option<&'static str> {
+    if name.trim().is_empty() {
+        Some("不能是空白")
+    } else if name.contains(['\\', '/', ':', '*', '?', '"', '<', '>', '|']) || name.chars().any(|c| c < ' ') {
+        Some("不能包含 \\ / : * ? \" < > |")
+    } else if name.ends_with(['.', ' ']) {
+        Some("結尾不能是句點或空白")
+    } else {
+        None
+    }
+}
+
 fn new_job(env: Env, dir: PathBuf, folder: bool) -> JobOut {
     let (kind, stem, ext) =
         if folder { (OpKind::NewFolder, "新增資料夾", "") } else { (OpKind::NewFile, "新增 文字文件", ".txt") };
@@ -950,8 +1079,7 @@ fn invert_job(env: Env, kind: OpKind, rec: Record) -> JobOut {
         }
         None => OpEvent::Done { kind, created: out.created },
     };
-    // 復原是反向走訪，再反轉回來，重做時順序才會一致
-    out.steps.reverse();
+    // `steps` 依實際執行的順序存，下次反向走訪才會一步步退回；`leftover` 是反向走訪時留下的，要轉回來
     out.leftover.reverse();
     JobOut { event, steps: out.steps, leftover: out.leftover }
 }
@@ -1009,10 +1137,31 @@ fn run_batch(
 }
 
 fn invert_moved(env: Env, kind: OpKind, steps: Record, out: &mut Inverted) {
+    let make = |s: &Step, new: &Path| match s {
+        Step::Moved { from, to } => {
+            Step::Moved { from: to.clone(), to: in_dir(from.parent().unwrap_or(Path::new("")), new) }
+        }
+        _ => unreachable!(),
+    };
     let mut batch = vec![];
     let mut guard = Guard::default();
-    for s in steps {
+    let mut busy: HashSet<String> = HashSet::new();
+    let mut steps = steps.into_iter();
+    while let Some(s) = steps.next() {
         let Step::Moved { from, to } = &s else { continue };
+        // 這一步可能要等前面的做完才成立：批次改名會接續使用彼此的名稱，資料夾搬回來後裡面的東西才找得到
+        if [from, to].iter().any(|p| p.ancestors().any(|a| busy.contains(&key(a)))) {
+            let before = out.leftover.len();
+            run_batch(env, kind, FILEOPERATION_FLAGS(0), std::mem::take(&mut guard), std::mem::take(&mut batch), out, make);
+            busy.clear();
+            if out.leftover.len() > before {
+                // 前面的沒做成，後面接續的都先保留，之後可以再試一次
+                out.leftover.push(s);
+                out.leftover.extend(steps);
+                return;
+            }
+        }
+        busy.extend([key(from), key(to)]);
         let ok = if exists(to) { check_target(from, Some(to)) } else { Err(format!("找不到「{}」", file_name(to))) };
         if let Err(m) = ok {
             out.stale.push(m);
@@ -1029,12 +1178,7 @@ fn invert_moved(env: Env, kind: OpKind, steps: Record, out: &mut Inverted) {
         let src = to.clone();
         batch.push((s, src, act));
     }
-    run_batch(env, kind, FILEOPERATION_FLAGS(0), guard, batch, out, |s, new| match s {
-        Step::Moved { from, to } => {
-            Step::Moved { from: to.clone(), to: in_dir(from.parent().unwrap_or(Path::new("")), new) }
-        }
-        _ => unreachable!(),
-    });
+    run_batch(env, kind, FILEOPERATION_FLAGS(0), guard, batch, out, make);
 }
 
 fn invert_present(env: Env, kind: OpKind, steps: Record, out: &mut Inverted) {
@@ -1196,7 +1340,7 @@ mod archive {
         }
     }
 
-    fn from_acp(b: &[u8]) -> String {
+    pub(in crate::backend) fn from_acp(b: &[u8]) -> String {
         if let Ok(s) = std::str::from_utf8(b) {
             return s.to_owned();
         }
@@ -1454,6 +1598,46 @@ mod archive {
         }
     }
 
+    pub(super) fn extract_items_job(shared: &Arc<Shared>, file: PathBuf, items: Vec<PathBuf>, dest: PathBuf) -> JobOut {
+        let kind = OpKind::ExtractItems;
+        let tmp = temp_beside(&dest, "zip");
+        if let Err(e) = fs::create_dir(&tmp) {
+            return JobOut::failed(kind, format!("無法解壓縮到「{}」：{}", file_name(&dest), io_message(&e)));
+        }
+        let stop = || shared.closing.load(Ordering::SeqCst);
+        let r = super::super::zipfs::extract(&file, &items, &tmp, stop).map(|top| {
+            mark_of_the_web(&file, &tmp);
+            let (mut made, mut error) = (vec![], None);
+            for p in top {
+                let name = file_name(&p);
+                // 資料夾名稱裡的句點不是副檔名
+                let (stem, ext) = match name.rfind('.').filter(|&i| i > 0 && !p.is_dir()) {
+                    Some(i) => name.split_at(i),
+                    None => (name.as_str(), ""),
+                };
+                match finalize(&p, &dest, stem, ext) {
+                    Ok(to) => made.push(to),
+                    Err(m) => error = Some(m),
+                }
+            }
+            (made, error)
+        });
+        // 只刪掉沒有搬出去的部分
+        let _ = fs::remove_dir_all(&tmp);
+        match r {
+            Ok((made, None)) => {
+                let steps = made.iter().cloned().map(Step::Present).collect();
+                JobOut::done(kind, made, steps)
+            }
+            Ok((made, Some(m))) => JobOut {
+                event: OpEvent::Failed { kind, message: format!("部分項目無法解壓縮：{m}") },
+                steps: made.into_iter().map(Step::Present).collect(),
+                leftover: vec![],
+            },
+            Err(m) => JobOut::failed(kind, format!("解壓縮失敗：{m}")),
+        }
+    }
+
     /// 解到新的暫存資料夾。回傳 (資料夾, 警告)；失敗時不留下任何東西。
     fn unpack(shared: &Arc<Shared>, file: &Path, dir: &Path, stem: &str) -> Result<(PathBuf, Option<String>), String> {
         let new_dir = || -> Result<PathBuf, String> {
@@ -1521,7 +1705,7 @@ mod archive {
     }
 
     /// 與檔案總管相同：把「來自網際網路」標記傳給解出來的檔案，SmartScreen 才會生效
-    fn mark_of_the_web(archive: &Path, dir: &Path) {
+    pub(in crate::backend) fn mark_of_the_web(archive: &Path, dir: &Path) {
         let stream = |p: &Path| {
             let mut s = p.as_os_str().to_owned();
             s.push(":Zone.Identifier");
@@ -1756,7 +1940,7 @@ mod clip {
         v
     }
 
-    pub(super) fn parse_hdrop(b: &[u8]) -> Vec<PathBuf> {
+    pub(in crate::backend) fn parse_hdrop(b: &[u8]) -> Vec<PathBuf> {
         let u32_at = |i: usize| b.get(i..i + 4).map(|s| u32::from_le_bytes([s[0], s[1], s[2], s[3]]));
         let (Some(off), Some(is_wide)) = (u32_at(0), u32_at(16)) else { return vec![] };
         let Some(data) = b.get(off as usize..) else { return vec![] };
@@ -1863,6 +2047,11 @@ pub fn clipboard_get_files() -> Option<(Vec<PathBuf>, bool)> {
     let files = clip::parse_hdrop(&c.get(clip::HDROP)?);
     let cut = c.get(clip::drop_effect_format()).is_some_and(|e| clip::is_cut(&e));
     (!files.is_empty()).then_some((files, cut))
+}
+
+/// 剪貼簿內容每換一次就會改變的編號
+pub fn clipboard_sequence() -> u32 {
+    unsafe { windows::Win32::System::DataExchange::GetClipboardSequenceNumber() }
 }
 
 /// 便宜的檢查，不開啟剪貼簿
@@ -2096,7 +2285,6 @@ impl Drop for MenuOwner {
 
 /// `at` 為 None 時顯示在滑鼠位置
 fn track_menu(h: isize, dir: Option<&Path>, items: &[PathBuf], at: Option<POINT>) -> WinResult<NativeMenuResult> {
-    dark_menus();
     let (cm, menu) = shell_menu(h, dir, items)?;
     let _site = Sited::new(&cm, h);
     let owner = MenuOwner::new(h)?;
@@ -2160,22 +2348,6 @@ fn invoke(cm: &IContextMenu, h: isize, cmd: u32, at: Option<POINT>) -> WinResult
     }
 }
 
-/// 讓 Win32 選單使用深色。這是未公開的 uxtheme 函式（只有序號），取不到就維持淺色。
-fn dark_menus() {
-    use windows::Win32::System::LibraryLoader::*;
-    static ONCE: Once = Once::new();
-    ONCE.call_once(|| unsafe {
-        let Ok(ux) = LoadLibraryExW(w!("uxtheme.dll"), None, LOAD_LIBRARY_SEARCH_SYSTEM32) else { return };
-        let ordinal = |n: usize| GetProcAddress(ux, PCSTR(n as *const u8));
-        let (Some(set_mode), Some(flush)) = (ordinal(135), ordinal(136)) else { return };
-        const FORCE_DARK: i32 = 2;
-        let set_mode: unsafe extern "system" fn(i32) -> i32 = std::mem::transmute(set_mode);
-        let flush: unsafe extern "system" fn() = std::mem::transmute(flush);
-        set_mode(FORCE_DARK);
-        flush();
-    });
-}
-
 // ───────────── 拖曳 ─────────────
 
 /// 開始 OLE 拖曳（在 UI 執行緒執行，會阻塞到放開）。回傳 true 表示檔案被移走。
@@ -2190,7 +2362,9 @@ pub fn drag_out(paths: &[PathBuf], allow_move: bool) -> bool {
         let win = GetActiveWindow();
         let moving = if allow_move { DROPEFFECT_MOVE.0 } else { 0 };
         let allowed = DROPEFFECT(DROPEFFECT_COPY.0 | DROPEFFECT_LINK.0 | moving);
+        super::drop::set_own(true);
         let effect = SHDoDragDrop(None, &data, None, allowed).unwrap_or(DROPEFFECT_NONE);
+        super::drop::set_own(false);
         if !win.is_invalid() {
             // 放開滑鼠的訊息被 OLE 吃掉了，補一個給 winit，否則 egui 會以為按鍵還按著。
             // 位置固定在左上角，避免被當成放到某個資料夾上
@@ -2200,73 +2374,6 @@ pub fn drag_out(paths: &[PathBuf], allow_move: bool) -> bool {
         // 只回報、不自行刪除來源：Shell 目標會自己搬走，其他程式回報「移動」時未必真的保存了檔案
         effect == DROPEFFECT_MOVE || paths.iter().any(|p| !exists(p))
     })
-}
-
-// ───────────── 視窗樣式 ─────────────
-
-/// 視窗樣式：Win11 圓角、深色邊框。
-pub fn style_window(hwnd_: isize) {
-    use windows::Win32::Graphics::Dwm::*;
-    if hwnd_ == 0 {
-        return;
-    }
-    let h = hwnd(hwnd_);
-    // COLORREF 是 0x00BBGGRR；標題列顏色用在無邊框視窗頂端那 1px 的非工作區
-    let attrs = [
-        (DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND.0 as u32),
-        (DWMWA_USE_IMMERSIVE_DARK_MODE, 1),
-        (DWMWA_BORDER_COLOR, 0x003a_3a3a),
-        (DWMWA_CAPTION_COLOR, 0x0020_2020),
-    ];
-    unsafe {
-        for (a, v) in attrs {
-            // Windows 10 不支援其中幾項，忽略即可
-            let _ = DwmSetWindowAttribute(h, a, &raw const v as *const c_void, 4);
-        }
-        _ = SetWindowSubclass(h, Some(frame_proc), 1, 0);
-    }
-    dark_menus();
-}
-
-/// winit 已把最大化的工作區限制在工作列以外；但工作列「自動隱藏」時工作區等於整個螢幕，
-/// 視窗蓋滿會讓工作列叫不出來，所以在那一側留 2px。
-unsafe extern "system" fn frame_proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM, id: usize, _: usize) -> LRESULT {
-    unsafe {
-        let r = DefSubclassProc(h, msg, wp, lp);
-        match msg {
-            WM_NCCALCSIZE if wp.0 != 0 && IsZoomed(h).as_bool() => {
-                let rc = &mut (*(lp.0 as *mut NCCALCSIZE_PARAMS)).rgrc[0];
-                leave_room_for_taskbar(rc);
-            }
-            WM_NCDESTROY => _ = RemoveWindowSubclass(h, Some(frame_proc), id),
-            _ => {}
-        }
-        r
-    }
-}
-
-fn leave_room_for_taskbar(rc: &mut RECT) {
-    use windows::Win32::Graphics::Gdi::*;
-    unsafe {
-        let mut mi = MONITORINFO { cbSize: size_of::<MONITORINFO>() as u32, ..Default::default() };
-        let mon = MonitorFromRect(rc, MONITOR_DEFAULTTONEAREST);
-        // 工作區小於螢幕 = 工作列一直顯示，不需要處理
-        if !GetMonitorInfoW(mon, &mut mi).as_bool() || *rc != mi.rcMonitor {
-            return;
-        }
-        for edge in [ABE_LEFT, ABE_TOP, ABE_RIGHT, ABE_BOTTOM] {
-            let mut d =
-                APPBARDATA { cbSize: size_of::<APPBARDATA>() as u32, uEdge: edge, rc: mi.rcMonitor, ..Default::default() };
-            if SHAppBarMessage(ABM_GETAUTOHIDEBAREX, &mut d) != 0 {
-                match edge {
-                    ABE_LEFT => rc.left += 2,
-                    ABE_TOP => rc.top += 2,
-                    ABE_RIGHT => rc.right -= 2,
-                    _ => rc.bottom -= 2,
-                }
-            }
-        }
-    }
 }
 
 #[cfg(test)]
@@ -2466,6 +2573,67 @@ mod tests {
         assert!(exists(&old) && exists(&t.0.join("dst/夾/新.txt")));
         // 若允許復原，會把使用者原有的「舊.txt」一起丟掉
         assert!(!o.can_undo());
+    }
+
+    #[test]
+    #[ignore = "真的操作檔案，Windows 會記進「最近使用」並影響快速存取"]
+    fn rename_many_chain() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let t = Tmp::new("rename_many");
+        let mut o = quiet_ops();
+        let f: Vec<PathBuf> = (1..=4).map(|i| t.0.join(format!("{i}.bin"))).collect();
+        (0..3).for_each(|i| fs::write(&f[i], format!("{i}")).unwrap());
+        let state = || {
+            let mut v: Vec<String> =
+                fs::read_dir(&t.0).unwrap().map(|e| e.unwrap().path()).map(|p| format!("{}={}", file_name(&p), read(&p))).collect();
+            v.sort();
+            v.join(" ")
+        };
+        let (before, after) = ("1.bin=0 2.bin=1 3.bin=2", "2.bin=0 3.bin=1 4.bin=2");
+        let plan = || (0..3).map(|i| (f[i].clone(), format!("{}.bin", i + 2))).collect::<Vec<_>>();
+        // 順著回報的步驟走，每個檔案最後都要在正確的位置
+        let follow = |o: &mut T, mut at: Vec<PathBuf>| {
+            for (from, to) in o.0.take_moved() {
+                at.iter_mut().filter(|p| **p == from).for_each(|p| *p = to.clone());
+            }
+            at
+        };
+        o.rename_many(plan());
+        done(&mut o);
+        assert_eq!(state(), after);
+        assert_eq!(follow(&mut o, f[..3].to_vec()), f[1..]);
+        o.undo();
+        done(&mut o);
+        assert_eq!(state(), before);
+        assert_eq!(follow(&mut o, f[1..].to_vec()), f[..3]);
+        o.redo();
+        done(&mut o);
+        assert_eq!(state(), after);
+        assert_eq!(follow(&mut o, f[..3].to_vec()), f[1..]);
+        o.undo();
+        done(&mut o);
+        o.0.take_moved();
+        // 其中一個正在使用：不可以只做一半，也不可以留下暫時的名稱
+        for i in 0..3 {
+            let lock = fs::OpenOptions::new().read(true).share_mode(1).open(&f[i]).unwrap();
+            o.rename_many(plan());
+            failed(&mut o);
+            drop(lock);
+            assert_eq!(state(), before, "{i}");
+            assert_eq!(follow(&mut o, f[..3].to_vec()), f[..3]);
+        }
+        // 互換
+        o.rename_many(vec![(f[0].clone(), "2.bin".into()), (f[1].clone(), "1.bin".into())]);
+        done(&mut o);
+        assert_eq!(state(), "1.bin=1 2.bin=0 3.bin=2");
+        o.undo();
+        done(&mut o);
+        assert_eq!(state(), before);
+        o.rename_many(vec![(f[0].clone(), "3.bin".into())]);
+        failed(&mut o);
+        o.rename_many(vec![(f[0].clone(), "a.bin".into()), (f[1].clone(), "A.BIN".into())]);
+        failed(&mut o);
+        assert_eq!(state(), before);
     }
 
     #[test]

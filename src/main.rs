@@ -5,9 +5,12 @@ mod backend;
 #[cfg(debug_assertions)]
 mod dev;
 mod model;
+mod plugins;
 mod settings;
+mod tags;
 mod theme;
 mod ui;
+mod views;
 
 use eframe::egui::{ViewportBuilder, vec2};
 
@@ -23,7 +26,8 @@ fn main() -> eframe::Result {
     let mut viewport = ViewportBuilder::default()
         .with_title("檔案總管")
         .with_decorations(false)
-        .with_drag_and_drop(true)
+        // 拖放由 backend/drop.rs 自己接收，才知道放開的位置
+        .with_drag_and_drop(false)
         .with_min_inner_size(vec2(520.0, 360.0))
         .with_inner_size(vec2(1280.0, 800.0));
     #[cfg(debug_assertions)]
@@ -32,6 +36,9 @@ fn main() -> eframe::Result {
     }
     // 一般啟動時，第一個非選項參數就是要開啟的資料夾
     let start = if dev.is_none() { args.into_iter().find(|a| !a.starts_with("--")) } else { None };
+
+    // 「新視窗」開的視窗要錯開一點，不然會完全蓋住原本的
+    let cascade = std::env::args().any(|a| a == "--cascade");
 
     let options = eframe::NativeOptions {
         viewport,
@@ -46,9 +53,9 @@ fn main() -> eframe::Result {
         options,
         Box::new(move |cc| {
             #[cfg(debug_assertions)]
-            let app = app::App::new(cc, start, dev);
+            let app = app::App::new(cc, start, cascade, dev);
             #[cfg(not(debug_assertions))]
-            let app = app::App::new(cc, start);
+            let app = app::App::new(cc, start, cascade);
             Ok(Box::new(app))
         }),
     )
