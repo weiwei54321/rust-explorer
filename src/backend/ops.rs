@@ -90,6 +90,8 @@ struct Env {
 #[derive(Default)]
 struct Shared {
     active: AtomicUsize,
+    /// 程式正在結束：不再啟動子程式，做到一半的壓縮／解壓縮一律當成失敗並清掉
+    closing: std::sync::atomic::AtomicBool,
     /// 執行中的 tar／powershell，結束程式時要能中止
     kids: Mutex<HashMap<usize, std::process::Child>>,
 }
@@ -105,6 +107,8 @@ pub struct Ops {
     /// 復原／重做必須依序執行，否則連按兩次 Ctrl+Z 會互相踩到
     history_busy: bool,
     history_queue: VecDeque<OpKind>,
+    /// 進行中的一般操作數（不含復原／重做）
+    running: usize,
 }
 
 impl Ops {
@@ -120,6 +124,7 @@ impl Ops {
             redo: vec![],
             history_busy: false,
             history_queue: VecDeque::new(),
+            running: 0,
         }
     }
     /// 系統對話框（進度、衝突、確認）的擁有者視窗
@@ -129,6 +134,9 @@ impl Ops {
     pub fn poll(&mut self) -> Vec<OpEvent> {
         let mut out = vec![];
         while let Ok((kind, job)) = self.rx.try_recv() {
+            if !matches!(kind, OpKind::Undo | OpKind::Redo) {
+                self.running = self.running.saturating_sub(1);
+            }
             match kind {
                 OpKind::Undo | OpKind::Redo => {
                     self.history_busy = false;
@@ -161,7 +169,10 @@ impl Ops {
         self.shared.active.load(Ordering::SeqCst) > 0
     }
 
-    fn spawn(&self, kind: OpKind, job: impl FnOnce(Env, &Arc<Shared>) -> JobOut + Send + 'static) {
+    fn spawn(&mut self, kind: OpKind, job: impl FnOnce(Env, &Arc<Shared>) -> JobOut + Send + 'static) {
+        if !matches!(kind, OpKind::Undo | OpKind::Redo) {
+            self.running += 1;
+        }
         let (tx, ctx, env, shared) = (self.tx.clone(), self.ctx.clone(), self.env, self.shared.clone());
         shared.active.fetch_add(1, Ordering::SeqCst);
         let run = move || {
@@ -204,6 +215,10 @@ impl Ops {
     pub fn extract(&mut self, zip: PathBuf) {
         self.spawn(OpKind::Extract, move |_, sh| extract_job(sh, zip));
     }
+    /// 一般操作進行中時，堆疊頂端還是更早的操作；這時復原會動到使用者沒想到的檔案。
+    pub fn history_ready(&self) -> bool {
+        self.running == 0
+    }
     pub fn undo(&mut self) {
         self.history_queue.push_back(OpKind::Undo);
         if !self.history_busy {
@@ -245,6 +260,7 @@ impl Drop for Ops {
         if !self.is_busy() {
             return;
         }
+        self.shared.closing.store(true, Ordering::SeqCst);
         for k in lock(&self.shared.kids).values_mut() {
             let _ = k.kill();
         }
@@ -681,17 +697,27 @@ fn perform(env: Env, flags: FILEOPERATION_FLAGS, guard: Guard, acts: &[Act]) -> 
 }
 
 /// 回傳引擎眼中的來源路徑，供比對回報用
+/// 要被複製、搬移或刪除的項目。結尾是句點或空白的名稱會被 Win32 去掉結尾，
+/// 變成同資料夾裡的另一個檔案，所以直接拒絕。
+fn source_item(p: &Path) -> WinResult<IShellItem> {
+    const ERROR_INVALID_NAME: u32 = 123;
+    if file_name(p).ends_with(['.', ' ']) {
+        return Err(from_win32(ERROR_INVALID_NAME).into());
+    }
+    shell_item(p)
+}
+
 fn queue(op: &IFileOperation, a: &Act) -> WinResult<Option<PathBuf>> {
     unsafe {
         let none = None::<&IFileOperationProgressSink>;
         let item = match a {
             Act::Copy { src, dir } => {
-                let i = shell_item(src)?;
+                let i = source_item(src)?;
                 op.CopyItem(&i, &shell_item(dir)?, None, none)?;
                 i
             }
             Act::Move { src, dir, name } => {
-                let i = shell_item(src)?;
+                let i = source_item(src)?;
                 let d = shell_item(dir)?;
                 match name {
                     Some(n) => op.MoveItem(&i, &d, &HSTRING::from(n), none)?,
@@ -700,12 +726,12 @@ fn queue(op: &IFileOperation, a: &Act) -> WinResult<Option<PathBuf>> {
                 i
             }
             Act::Rename { src, name } => {
-                let i = shell_item(src)?;
+                let i = source_item(src)?;
                 op.RenameItem(&i, &HSTRING::from(name), none)?;
                 i
             }
             Act::Delete { src } => {
-                let i = shell_item(src)?;
+                let i = source_item(src)?;
                 op.DeleteItem(&i, none)?;
                 i
             }
@@ -1206,6 +1232,11 @@ mod archive {
 
     /// 執行子程式並等待；登記到 `shared` 讓程式結束時能中止它
     fn run(shared: &Arc<Shared>, mut cmd: Command, input: Option<Vec<u8>>) -> std::io::Result<Output> {
+        let closing = || shared.closing.load(Ordering::SeqCst);
+        let aborted = || std::io::Error::other("程式正在結束");
+        if closing() {
+            return Err(aborted());
+        }
         cmd.creation_flags(CREATE_NO_WINDOW).stderr(Stdio::piped());
         if input.is_some() {
             cmd.stdin(Stdio::piped());
@@ -1214,6 +1245,12 @@ mod archive {
         let (stdin, stderr) = (child.stdin.take(), child.stderr.take());
         let id = SEQ.fetch_add(1, Ordering::Relaxed);
         lock(&shared.kids).insert(id, child);
+        // 剛好在 Drop 清點之後才啟動的，自己中止
+        if closing()
+            && let Some(c) = lock(&shared.kids).get_mut(&id)
+        {
+            let _ = c.kill();
+        }
         // 分開寫入，避免清單很長時與 stderr 互相等待
         let writer = std::thread::spawn(move || {
             if let (Some(mut i), Some(data)) = (stdin, input) {
@@ -1231,6 +1268,9 @@ mod archive {
             Some(mut c) => c.wait()?.success(),
             None => false,
         };
+        if closing() && !ok {
+            return Err(aborted());
+        }
         Ok(Output { ok, stderr: from_acp(&err) })
     }
 
@@ -1262,7 +1302,7 @@ mod archive {
         $z=New-Object IO.Compression.ZipArchive($fs,[IO.Compression.ZipArchiveMode]::Create,$false,[Text.Encoding]::UTF8); \
         function Add($p,$n) { $i=Get-Item -LiteralPath $p -Force; \
           if ($i.PSIsContainer) { [void]$z.CreateEntry($n+'/'); \
-            if (-not ($i.Attributes -band [IO.FileAttributes]::ReparsePoint)) { \
+            if ($i.LinkType) { [Console]::Error.WriteLine('SKIPPED-LINK') } else { \
               foreach ($c in $i.GetFileSystemInfos()) { Add $c.FullName ($n+'/'+$c.Name) } } } \
           else { [void][IO.Compression.ZipFileExtensions]::CreateEntryFromFile($z,$p,$n) } }; \
         try { for ($k=1;$k -lt $a.Count;$k++) { Add $a[$k] ([IO.Path]::GetFileName($a[$k])) } } \
@@ -1327,12 +1367,18 @@ mod archive {
             args.extend(paths.iter().map(|p| p.to_string_lossy().into_owned()));
             powershell(shared, ZIP, &args)
         };
+        let skipped = r.as_ref().is_ok_and(|o| o.stderr.contains("SKIPPED-LINK"));
         let r = match r {
             Ok(o) if o.ok => finalize(&tmp, dir, &stem, ".zip"),
             Ok(o) => Err(last_line(&o.stderr)),
             Err(e) => Err(io_message(&e)),
         };
         match r {
+            Ok(p) if skipped => JobOut {
+                event: OpEvent::Failed { kind, message: "已建立壓縮檔，但連結資料夾的內容沒有包含在內".into() },
+                steps: vec![Step::Present(p)],
+                leftover: vec![],
+            },
             Ok(p) => JobOut::done(kind, vec![p.clone()], vec![Step::Present(p)]),
             Err(m) => {
                 let _ = fs::remove_file(&tmp);
@@ -1878,7 +1924,6 @@ mod site {
 
     unsafe extern "system" fn query(t: P, iid: *const windows::core::GUID, out: *mut P) -> HRESULT {
         unsafe {
-            eprintln!("QI {:?}", *iid);
             if out.is_null() || iid.is_null() {
                 return E_POINTER;
             }
@@ -1905,7 +1950,6 @@ mod site {
         }
     }
     unsafe extern "system" fn get_window(t: P, out: *mut HWND) -> HRESULT {
-        eprintln!("GetWindow");
         unsafe {
             if out.is_null() {
                 return E_POINTER;
@@ -2135,7 +2179,7 @@ fn dark_menus() {
 // ───────────── 拖曳 ─────────────
 
 /// 開始 OLE 拖曳（在 UI 執行緒執行，會阻塞到放開）。回傳 true 表示檔案被移走。
-pub fn drag_out(paths: &[PathBuf]) -> bool {
+pub fn drag_out(paths: &[PathBuf], allow_move: bool) -> bool {
     use windows::Win32::UI::Input::KeyboardAndMouse::{GetActiveWindow, GetAsyncKeyState, VK_LBUTTON, VK_RBUTTON};
     sta(|| unsafe {
         let Ok(data) = data_object(paths) else { return false };
@@ -2144,7 +2188,8 @@ pub fn drag_out(paths: &[PathBuf]) -> bool {
             return false;
         }
         let win = GetActiveWindow();
-        let allowed = DROPEFFECT(DROPEFFECT_COPY.0 | DROPEFFECT_MOVE.0 | DROPEFFECT_LINK.0);
+        let moving = if allow_move { DROPEFFECT_MOVE.0 } else { 0 };
+        let allowed = DROPEFFECT(DROPEFFECT_COPY.0 | DROPEFFECT_LINK.0 | moving);
         let effect = SHDoDragDrop(None, &data, None, allowed).unwrap_or(DROPEFFECT_NONE);
         if !win.is_invalid() {
             // 放開滑鼠的訊息被 OLE 吃掉了，補一個給 winit，否則 egui 會以為按鍵還按著。

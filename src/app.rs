@@ -29,6 +29,8 @@ pub struct App {
     rename_after_load: bool,
     /// 搜尋結果中正在被刪除／搬移／改名的項目；完成後就地更新，不重跑整個搜尋
     touched: Vec<PathBuf>,
+    /// 檔案操作開始時的分頁、位置與選取；使用者之後改了選取就不可再搶走
+    op_from: Option<(u64, Location, HashSet<PathBuf>)>,
     /// 需要在 frame 結尾、放開所有借用後才執行的阻塞式系統呼叫
     native_menu: Option<MenuTarget>,
     drag_out: Option<Vec<PathBuf>>,
@@ -75,6 +77,7 @@ impl App {
             select_after_load: vec![],
             rename_after_load: false,
             touched: vec![],
+            op_from: None,
             native_menu: None,
             drag_out: None,
             #[cfg(debug_assertions)]
@@ -322,7 +325,12 @@ impl App {
                     self.update_search_results(kind, &created);
                     // 操作期間使用者可能已切到別處，只有還在同一個資料夾時才選取結果
                     let here = self.current_dir();
-                    if here.is_some() && created.first().and_then(|p| p.parent()) == here.as_deref() {
+                    let t = self.st.tab();
+                    let untouched = t.rename.is_none()
+                        && self.op_from.as_ref().is_some_and(|(id, loc, sel)| {
+                            *id == t.id && *loc == t.location && t.selection.set.is_subset(sel)
+                        });
+                    if untouched && here.is_some() && created.first().and_then(|p| p.parent()) == here.as_deref() {
                         self.select_after_load = created;
                         self.rename_after_load = matches!(kind, OpKind::NewFolder | OpKind::NewFile);
                     }
@@ -457,11 +465,16 @@ impl App {
         self.st.toasts.push(Toast { text: text.into(), is_error, until });
     }
 
+    fn is_guarded(&self, p: &Path) -> bool {
+        let page = matches!(self.st.tab().location, Location::Home | Location::ThisPc);
+        places::is_protected(p) || (page && self.st.places.is_pinned(p))
+    }
+
     /// 常用頁和本機頁的選取可能是「下載」這類系統資料夾或整顆磁碟，不可讓 Delete 誤刪。
     fn refuse_protected(&mut self, ctx: &Context, paths: &[PathBuf]) -> bool {
-        let bad = paths.iter().find(|p| places::is_protected(p)).cloned();
+        let bad = paths.iter().find(|p| self.is_guarded(p)).cloned();
         if let Some(p) = &bad {
-            self.toast(ctx, format!("「{}」是系統資料夾，無法在這裡刪除或搬移。", places::display_name(p)), true);
+            self.toast(ctx, format!("「{}」是系統或釘選的資料夾，無法在這裡刪除或搬移。", places::display_name(p)), true);
         }
         bad.is_some()
     }
@@ -489,6 +502,21 @@ impl App {
 
     fn apply(&mut self, ctx: &Context, action: Action) {
         let hwnd = self.st.hwnd;
+        if matches!(
+            action,
+            Action::Paste
+                | Action::NewFolder
+                | Action::NewTextFile
+                | Action::Compress
+                | Action::Extract(_)
+                | Action::CommitRename { .. }
+                | Action::DropFiles { .. }
+                | Action::Undo
+                | Action::Redo
+        ) {
+            let t = self.st.tab();
+            self.op_from = Some((t.id, t.location.clone(), t.selection.set.clone()));
+        }
         match action {
             Action::Navigate(l) => self.navigate(ctx, l),
             Action::NavigateText(s) => match places::resolve_text(&s) {
@@ -676,6 +704,9 @@ impl App {
                 if !p.is_empty() {
                     ops::properties(hwnd, &p);
                 }
+            }
+            Action::Undo | Action::Redo if !self.st.ops.history_ready() => {
+                self.toast(ctx, "檔案操作進行中，完成後才能復原或重做。", false);
             }
             Action::Undo => self.st.ops.undo(),
             Action::Redo => self.st.ops.redo(),
@@ -1055,9 +1086,15 @@ impl eframe::App for App {
         if !dropped.is_empty()
             && let Some(dest) = self.current_dir()
         {
-            let same_drive = dropped.iter().all(|p| p.components().next() == dest.components().next());
+            // 系統沒有告訴我們放開的位置，一律放進目前資料夾；所以預設用複製，來源不會消失
             let (ctrl, shift) = ctx.input(|i| (i.modifiers.ctrl, i.modifiers.shift));
-            out.push(Action::DropFiles { paths: dropped, dest, copy: ctrl || (!shift && !same_drive) });
+            // 從這裡拖出去又拖回來，不該產生複本
+            let same_dir = dropped.iter().all(|p| p.parent() == Some(dest.as_path()));
+            if !same_dir || ctrl {
+                let verb = if shift { "移動" } else { "複製" };
+                self.toast(&ctx, format!("{verb} {} 個項目到「{}」", dropped.len(), places::display_name(&dest)), false);
+                out.push(Action::DropFiles { paths: dropped, dest, copy: !shift });
+            }
         }
 
         if !out.is_empty() {
@@ -1085,7 +1122,7 @@ impl eframe::App for App {
             self.sync_clipboard();
         }
         if let Some(p) = self.drag_out.take()
-            && ops::drag_out(&p)
+            && ops::drag_out(&p, !p.iter().any(|p| self.is_guarded(p)))
         {
             self.start_load(&ctx, true);
         }
