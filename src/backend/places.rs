@@ -32,6 +32,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 use windows::core::{GUID, HSTRING, Interface, PCSTR, PWSTR};
 
+use super::zipfs;
 use super::listing::{self, lock};
 use crate::model::{DriveInfo, Entry, EntryKind, Location};
 
@@ -473,6 +474,15 @@ fn link_target(link: &IShellLinkW, file: &IPersistFile, lnk: &Path) -> Option<Pa
     (!s.is_empty()).then(|| PathBuf::from(expand_env(&s)))
 }
 
+/// 捷徑指向資料夾時，回傳那個資料夾。會讀檔案，請在背景執行緒呼叫。
+pub fn link_folder(lnk: &Path) -> Option<PathBuf> {
+    let _com = Com::new();
+    let link: IShellLinkW = unsafe { CoCreateInstance(&ShellLink, None, CLSCTX_INPROC_SERVER) }.ok()?;
+    let target = link_target(&link, &link.cast().ok()?, lnk)?;
+    // 不存在或連不上時交給系統處理，它會顯示原因並協助尋找
+    (!wsl_missing(&target) && std::fs::metadata(&target).is_ok_and(|m| m.is_dir())).then_some(target)
+}
+
 /// 「最近使用的項目」資料夾中的捷徑：(捷徑, 目標, 捷徑修改時間)，新的在前。
 fn recent_links(mut f: impl FnMut(PathBuf, PathBuf, Option<SystemTime>) -> bool) -> Option<()> {
     let dir = known_folder(Known::Recent)?;
@@ -782,6 +792,20 @@ impl Places {
         changed
     }
 
+    /// 系統通知有磁碟插入或移除（包含讀卡機換卡，磁碟機代號不會變）。
+    pub fn drives_plugged(&mut self) {
+        self.drive_mask = unsafe { GetLogicalDrives() };
+        self.refresh_drives();
+    }
+
+    /// 本機磁碟機代號還在不在；網路路徑一律當作在。
+    pub fn drive_present(&self, p: &Path) -> bool {
+        match listing::drive_letter(p) {
+            Some(c) => self.drive_mask >> (c.to_ascii_uppercase() as u32 - 'A' as u32) & 1 != 0,
+            None => true,
+        }
+    }
+
     /// 重新在背景載入全部。
     pub fn refresh(&mut self) {
         self.refresh_shell();
@@ -921,7 +945,7 @@ impl Places {
                         .collect()
                 });
             }
-            Location::Home | Location::Gallery => return Some(vec![]),
+            Location::Home | Location::Gallery | Location::Zip { .. } => return Some(vec![]),
             Location::Network | Location::Path(_) => {}
         }
         let c = self.children.entry(loc.clone()).or_default();
@@ -1244,6 +1268,10 @@ pub fn resolve_text(text: &str) -> Option<Location> {
         // 沒有權限或沒有媒體：位置存在，讓載入時顯示原因
         Err(e) => matches!(e.raw_os_error(), Some(5 | 21)),
     };
+    if !ok && let Some(file) = p.ancestors().skip(1).find(|a| zipfs::is_zip(a) && a.is_file()) {
+        let inner = p.strip_prefix(file).ok()?.to_path_buf();
+        return Some(Location::Zip { file: real_case(file), inner });
+    }
     ok.then(|| Location::Path(real_case(&p)))
 }
 

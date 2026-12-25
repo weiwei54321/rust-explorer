@@ -24,7 +24,7 @@ use windows::Win32::System::Time::{
 use windows::Win32::UI::Shell::{SHFILEINFOW, SHGFI_TYPENAME, SHGFI_USEFILEATTRIBUTES, SHGetFileInfoW};
 use windows::core::{HRESULT, HSTRING, PCWSTR};
 
-use super::places;
+use super::{places, zipfs};
 use crate::model::{Entry, EntryKind, FileCategory, Group, Location, SortKey};
 
 pub enum LoadMsg {
@@ -127,6 +127,10 @@ pub fn list(loc: &Location, ctx: &Context) -> Loader {
         Location::Path(p) if places::wsl_missing(&p) => Err("這台電腦沒有安裝 Windows 子系統 Linux 版。".into()),
         Location::Path(p) if is_server_root(&p) => list_shell(places::ShellRoot::Server(p), out),
         Location::Path(p) => list_dir(&p, out),
+        Location::Zip { file, inner } => zipfs::list(&file, &inner, |e| {
+            out.push(e);
+            !out.cancelled()
+        }),
         Location::Gallery => list_gallery(out),
         Location::Network => list_shell(places::ShellRoot::Network, out),
         Location::Home | Location::ThisPc => Ok(()),
@@ -313,7 +317,7 @@ fn entry_from(dir: &Path, fd: &WIN32_FIND_DATAW, localize: bool) -> Entry {
     }
 }
 
-fn lower_ext(name: &std::ffi::OsStr) -> String {
+pub(super) fn lower_ext(name: &std::ffi::OsStr) -> String {
     // 與 Shell 一致：「.gitignore」的副檔名是 gitignore
     let s = name.to_string_lossy();
     s.rfind('.').map(|i| s[i + 1..].to_lowercase()).unwrap_or_default()
@@ -540,6 +544,14 @@ pub fn search(root: &Location, query: &str, ctx: &Context) -> Loader {
                 v
             }
             Location::Path(p) => vec![p],
+            Location::Zip { file, inner } => {
+                let mut found = 0;
+                return zipfs::search(&file, &inner, |n| query.matches(n), |e| {
+                    out.push(e);
+                    found += 1;
+                    found < SEARCH_LIMIT && !out.cancelled()
+                });
+            }
         };
         let s = Search {
             query,
@@ -819,7 +831,20 @@ fn civil_from_days(z: i64) -> (i64, i64, i64) {
 
 fn local_midnight(day: i64) -> Option<SystemTime> {
     let (y, m, d) = civil_from_days(day);
-    let local = SYSTEMTIME { wYear: y as u16, wMonth: m as u16, wDay: d as u16, ..Default::default() };
+    local_time([y as u16, m as u16, d as u16, 0, 0, 0])
+}
+
+/// 本地時間（年、月、日、時、分、秒）
+pub(super) fn local_time(t: [u16; 6]) -> Option<SystemTime> {
+    let local = SYSTEMTIME {
+        wYear: t[0],
+        wMonth: t[1],
+        wDay: t[2],
+        wHour: t[3],
+        wMinute: t[4],
+        wSecond: t[5],
+        ..Default::default()
+    };
     let (mut utc, mut ft) = (SYSTEMTIME::default(), FILETIME::default());
     unsafe {
         TzSpecificLocalTimeToSystemTime(None, &local, &mut utc).ok()?;

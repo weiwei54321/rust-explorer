@@ -4,13 +4,14 @@ use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
 use eframe::egui::{
-    self, Align2, Color32, CursorIcon, Frame, Id, LayerId, Order, Rect, Response, Sense, Stroke, StrokeKind, Ui, pos2,
+    self, Align2, CursorIcon, Frame, Id, Rect, Response, Sense, Stroke, StrokeKind, Ui, pos2,
     vec2,
 };
 
 use super::chrome::menu::{self, Item};
 use super::chrome::pic::Pic;
 use super::{paint_icon, text_clipped};
+use crate::backend::zipfs;
 use crate::model::{Action, AppState, IconKey, Location};
 use crate::theme::{self, g};
 
@@ -18,9 +19,6 @@ const ROW_H: f32 = 32.0;
 const TOP_PAD: f32 = 6.0;
 const INDENT: f32 = 8.0;
 const WIDTH: std::ops::RangeInclusive<f32> = 100.0..=600.0;
-const PIN: Color32 = Color32::from_rgb(0x95, 0xa0, 0xa6);
-const RULE: Color32 = Color32::from_rgb(0x38, 0x38, 0x38);
-const SELECTED_EDGE: Color32 = Color32::from_rgb(0x2a, 0x2a, 0x2a);
 
 /// 同一個資料夾可能同時出現在快速存取與樹狀中，用區段區分。
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -59,7 +57,8 @@ impl Default for State {
     }
 }
 
-pub fn show(ui: &mut Ui, st: &mut AppState, out: &mut Vec<Action>) {
+/// 回傳與內容區的交界，之後交給 `draw_edge`。
+pub fn show(ui: &mut Ui, st: &mut AppState, out: &mut Vec<Action>) -> Rect {
     let avail = ui.available_rect_before_wrap();
     // 視窗很窄時只暫時縮小，不改使用者的設定
     let width = st.settings.sidebar_width.min(avail.width() - 200.0).max(*WIDTH.start());
@@ -67,7 +66,7 @@ pub fn show(ui: &mut Ui, st: &mut AppState, out: &mut Vec<Action>) {
         .exact_size(width)
         .resizable(false)
         .show_separator_line(false)
-        .frame(Frame::NONE.fill(theme::BG))
+        .frame(Frame::NONE.fill(theme::c().bg))
         .show(ui, |ui| tree(ui, st, out));
 
     let edge = avail.left() + width;
@@ -85,10 +84,13 @@ pub fn show(ui: &mut Ui, st: &mut AppState, out: &mut Vec<Action>) {
         st.settings.sidebar_width = crate::settings::Settings::default().sidebar_width;
     }
 
-    // 分隔線跨在兩個面板的交界上；右半邊會被內容區的底色蓋掉，所以畫在較高的圖層
-    let p = ui.ctx().layer_painter(LayerId::new(Order::Middle, Id::unique("sidebar_line")));
-    for (dx, c) in [(-1.5, 0x13), (-0.5, 0x20), (0.5, 0x2b), (1.5, 0x20)] {
-        p.vline(edge + dx, avail.y_range(), Stroke::new(1.0, Color32::from_gray(c)));
+    grip
+}
+
+/// 分隔線跨在兩個面板的交界上；右半邊會被內容區的底色蓋掉，所以要等內容區畫完再畫。
+pub fn draw_edge(ui: &Ui, grip: Rect) {
+    for (dx, c) in [-1.5, -0.5, 0.5, 1.5].into_iter().zip(theme::c().sidebar_edge) {
+        ui.painter().vline(grip.center().x + dx, grip.y_range(), Stroke::new(1.0, c));
     }
 }
 
@@ -174,11 +176,11 @@ fn tree(ui: &mut Ui, st: &mut AppState, out: &mut Vec<Action>) {
             let r = Rect::from_min_size(pos2(area.left(), top), vec2(area.width(), ROW_H));
             match &rows[i] {
                 Row::Rule => {
-                    ui.painter().hline((r.left() + 10.0)..=(r.right() - 10.0), r.top() + 16.5, Stroke::new(1.0, RULE));
+                    ui.painter().hline((r.left() + 10.0)..=(r.right() - 10.0), r.top() + 16.5, Stroke::new(1.0, theme::c().sidebar_rule));
                 }
                 Row::Loading { depth } => {
                     let r = r.with_min_x(r.left() + 55.0 + *depth as f32 * INDENT);
-                    text_clipped(ui, r, Align2::LEFT_CENTER, "載入中…", theme::body(), theme::TEXT_DISABLED);
+                    text_clipped(ui, r, Align2::LEFT_CENTER, "載入中…", theme::body(), theme::c().text_disabled);
                 }
                 Row::Node(n) => node_row(ui, r, n, selected == Some(i), st, &mut s, out),
             }
@@ -200,10 +202,10 @@ fn node_row(
     let resp = ui.interact(r, id, Sense::click());
     let bg = Rect::from_min_max(pos2(r.left() + 2.0, r.top()), pos2(r.right() - 2.0, r.bottom()));
     if selected {
-        ui.painter().rect_filled(bg, 1.0, theme::NAV_SELECTED);
-        ui.painter().rect_stroke(bg, 1.0, Stroke::new(1.0, SELECTED_EDGE), StrokeKind::Inside);
+        ui.painter().rect_filled(bg, 1.0, theme::c().nav_selected);
+        ui.painter().rect_stroke(bg, 1.0, Stroke::new(1.0, theme::c().nav_selected_edge), StrokeKind::Inside);
     } else if resp.hovered() || menu_open(ui, id) {
-        ui.painter().rect_filled(bg, 1.0, theme::HOVER);
+        ui.painter().rect_filled(bg, 1.0, theme::c().hover);
     }
 
     let x = r.left() + n.depth as f32 * INDENT;
@@ -212,7 +214,7 @@ fn node_row(
     if let Some(open) = n.expanded {
         let hit = Rect::from_center_size(pos2(x + 16.5, cy), vec2(22.0, ROW_H));
         let c = ui.interact(hit, id.with("chevron"), Sense::click());
-        let color = if c.hovered() { theme::TEXT } else { Color32::from_gray(0xd9) };
+        let color = if c.hovered() { theme::c().text } else { theme::gray(0xd9) };
         let at = pos2(x + 16.5, cy);
         let glyph = if open { g::CHEVRON_DOWN } else { g::CHEVRON_RIGHT };
         ui.painter().text(at, Align2::CENTER_CENTER, glyph, theme::glyph(11.0), color);
@@ -227,6 +229,7 @@ fn node_row(
         (_, Location::Gallery) => g::PICTURE,
         (_, Location::ThisPc) => g::THIS_PC,
         (_, Location::Network) => g::NETWORK,
+        (_, Location::Zip { .. }) => g::ZIP,
         (IconKey::Path(p), _) if p.parent().is_none() => g::DRIVE,
         _ => g::FOLDER,
     };
@@ -236,12 +239,12 @@ fn node_row(
     if n.pinned {
         // 實心圖釘的字型少了針，疊上外框版補齊
         for glyph in [g::PIN_FILL, g::PIN] {
-            ui.painter().text(pos2(r.right() - 11.0, cy), Align2::CENTER_CENTER, glyph, theme::glyph(12.0), PIN);
+            ui.painter().text(pos2(r.right() - 11.0, cy), Align2::CENTER_CENTER, glyph, theme::glyph(12.0), theme::c().sidebar_pin);
         }
         right = r.right() - 20.0;
     }
     let text = Rect::from_min_max(pos2(x + 55.0, r.top() - 1.0), pos2(right.max(x + 55.0), r.bottom() - 1.0));
-    text_clipped(ui, text, Align2::LEFT_CENTER, &n.name, theme::body(), theme::TEXT);
+    text_clipped(ui, text, Align2::LEFT_CENTER, &n.name, theme::body(), theme::c().text);
 
     if let Some(p) = n.loc.path() {
         drop_target(ui, &resp, p, out);
@@ -308,13 +311,17 @@ fn row_menu(resp: &Response, n: &Node, st: &AppState, s: &mut State, out: &mut V
 
 /// 拖放到資料夾時是否為複製。與 Windows 相同：Ctrl 複製、Shift 移動，否則同磁碟移動、不同磁碟複製。
 pub fn drop_is_copy(paths: &[PathBuf], dest: &Path, ctrl: bool, shift: bool) -> bool {
+    // 從 ZIP 裡拖出來是解壓縮，原本的壓縮檔不會變
+    if paths.first().is_some_and(|p| zipfs::inside(p).is_some()) {
+        return true;
+    }
     let root = |p: &Path| p.components().next().map(|c| c.as_os_str().to_ascii_lowercase());
     ctrl || (!shift && paths.iter().any(|p| root(p) != root(dest)))
 }
 
-/// 不能把資料夾放進自己或自己的子資料夾。
+/// 不能把資料夾放進自己或自己的子資料夾，也不能放進唯讀的 ZIP。
 pub fn can_drop(paths: &[PathBuf], dest: &Path) -> bool {
-    !paths.is_empty() && !paths.iter().any(|p| dest.starts_with(p))
+    !paths.is_empty() && !paths.iter().any(|p| dest.starts_with(p)) && zipfs::inside(dest).is_none()
 }
 
 /// 讓 `resp` 可以接收拖曳中的檔案（payload 是 files.rs 設定的 `Vec<PathBuf>`）。
@@ -324,10 +331,11 @@ pub fn drop_target(ui: &Ui, resp: &Response, dest: &Path, out: &mut Vec<Action>)
         ui.ctx().set_cursor_icon(CursorIcon::NotAllowed);
         return;
     }
-    ui.painter().rect_stroke(resp.rect.shrink(1.0), 3.0, Stroke::new(1.0, theme::ACCENT), StrokeKind::Inside);
+    ui.painter().rect_stroke(resp.rect.shrink(1.0), 3.0, Stroke::new(1.0, theme::c().accent), StrokeKind::Inside);
+    let (ctrl, shift) = ui.input(|i| (i.modifiers.ctrl, i.modifiers.shift));
+    let copy = drop_is_copy(&paths, dest, ctrl, shift);
+    crate::backend::drop::offer(copy);
     if let Some(paths) = resp.dnd_release_payload::<Vec<PathBuf>>() {
-        let (ctrl, shift) = ui.input(|i| (i.modifiers.ctrl, i.modifiers.shift));
-        let copy = drop_is_copy(&paths, dest, ctrl, shift);
         out.push(Action::DropFiles { paths: paths.to_vec(), dest: dest.to_path_buf(), copy });
     }
 }

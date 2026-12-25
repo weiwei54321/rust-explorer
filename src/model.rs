@@ -5,6 +5,7 @@ use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
+use crate::plugins::{Plugin, Tool};
 use crate::backend::{icons::IconCache, listing::Loader, ops::Ops, places::Places};
 use crate::settings::Settings;
 
@@ -21,6 +22,8 @@ pub enum Location {
     /// 網路
     Network,
     Path(PathBuf),
+    /// ZIP 檔裡的資料夾；`inner` 空白表示最上層。唯讀。
+    Zip { file: PathBuf, inner: PathBuf },
 }
 
 impl Location {
@@ -31,12 +34,26 @@ impl Location {
             Location::ThisPc => "本機".into(),
             Location::Network => "網路".into(),
             Location::Path(p) => crate::backend::places::display_name(p),
+            Location::Zip { file, inner } => {
+                inner.file_name().or(file.file_name()).unwrap_or_default().to_string_lossy().into_owned()
+            }
         }
     }
 
+    /// 真正存在於磁碟上的資料夾；ZIP 裡面不算，才不會有人想往裡面寫東西。
     pub fn path(&self) -> Option<&Path> {
         match self {
             Location::Path(p) => Some(p),
+            _ => None,
+        }
+    }
+
+    /// 顯示用的完整路徑，包含 ZIP 裡的位置
+    pub fn full_path(&self) -> Option<PathBuf> {
+        match self {
+            Location::Path(p) => Some(p.clone()),
+            Location::Zip { file, inner } if inner.as_os_str().is_empty() => Some(file.clone()),
+            Location::Zip { file, inner } => Some(file.join(inner)),
             _ => None,
         }
     }
@@ -48,6 +65,10 @@ impl Location {
                 Some(pp) if !pp.as_os_str().is_empty() => Location::Path(pp.to_path_buf()),
                 _ if p.to_string_lossy().starts_with(r"\\") => Location::Network,
                 _ => Location::ThisPc,
+            }),
+            Location::Zip { file, inner } => Some(match inner.parent() {
+                Some(up) => Location::Zip { file: file.clone(), inner: up.to_path_buf() },
+                None => Location::Path(file.parent()?.to_path_buf()),
             }),
             _ => None,
         }
@@ -72,6 +93,8 @@ impl Location {
             Location::ThisPc => IconKey::Shell("shell:::{20D04FE0-3AEA-1069-A2D8-08002B30309D}"),
             Location::Network => IconKey::Shell("shell:::{F02C1A0D-BE21-4350-88B0-7367FC96EF3C}"),
             Location::Path(p) => IconKey::Path(p.clone()),
+            Location::Zip { inner, .. } if !inner.as_os_str().is_empty() => IconKey::Folder,
+            Location::Zip { .. } => IconKey::Ext("zip".into()),
         }
     }
 }
@@ -464,6 +487,26 @@ pub enum Action {
     CloseMenu,
     /// 系統原生的完整右鍵選單
     ShowNativeMenu(MenuTarget),
+    // 插件
+    TogglePlugin(Plugin),
+    OpenTool(Tool),
+    CloseTool,
+    /// 空白鍵：開關快速預覽
+    TogglePreview,
+    ClosePreview,
+    /// 標上顏色（`tags::COLORS` 的索引）；None = 移除
+    SetTag(Vec<PathBuf>, Option<usize>),
+    ShelfAdd(Vec<PathBuf>),
+    ShelfRemove(PathBuf),
+    ShelfClear,
+    /// 把暫存籃的東西放進目前資料夾
+    ShelfPut { copy: bool },
+    /// (目前路徑, 新名稱)，整批算一個復原步驟
+    RenameMany(Vec<(PathBuf, String)>),
+    /// 丟到資源回收筒，與目前選取無關
+    Recycle(Vec<PathBuf>),
+    /// 把文字放到剪貼簿
+    CopyText(String),
 }
 
 // ───────────── 全域狀態 ─────────────
@@ -494,6 +537,14 @@ pub struct AppState {
     pub focus_search: bool,
     /// 主視窗 HWND
     pub hwnd: isize,
+    /// 開著的插件視窗
+    pub tool: Option<crate::ui::tools::OpenTool>,
+    /// 開著的快速預覽
+    pub preview: Option<crate::ui::preview::Preview>,
+    pub tags: crate::tags::Tags,
+    /// 暫存籃
+    pub shelf: Vec<PathBuf>,
+    pub sizes: crate::backend::scan::Sizes,
 }
 
 impl AppState {

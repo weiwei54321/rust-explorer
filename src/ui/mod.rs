@@ -4,7 +4,9 @@ pub mod context_menu;
 pub mod details_pane;
 pub mod files;
 pub mod home;
+pub mod preview;
 pub mod sidebar;
+pub mod tools;
 
 use eframe::egui::{Align2, Color32, Rect, Ui, pos2};
 
@@ -35,7 +37,7 @@ pub fn paint_icon(ui: &Ui, rect: Rect, tex: Option<IconTex>, fallback: &str, alp
                 Align2::CENTER_CENTER,
                 fallback,
                 theme::glyph(rect.height() * 0.8),
-                theme::TEXT_DISABLED,
+                theme::c().text_disabled,
             );
         }
     }

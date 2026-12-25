@@ -18,6 +18,7 @@ use super::{paint_icon, text_clipped};
 use crate::backend::icons::IconCache;
 use crate::backend::listing::{format_date, format_size};
 use crate::backend::places::{QuickItem, RecentItem};
+use crate::plugins::Plugin;
 use crate::model::*;
 use crate::theme::{self, g};
 
@@ -37,7 +38,6 @@ const TITLE_H: f32 = 45.0;
 const EMPTY_H: f32 = 48.0;
 
 const DRIVE_FULL: Color32 = Color32::from_rgb(0xda, 0x26, 0x26);
-const DRIVE_TRACK: Color32 = Color32::from_rgb(0x3a, 0x3a, 0x3a);
 
 /// 首頁的介面狀態，只留在記憶體。
 #[derive(Clone, Copy, Default)]
@@ -114,7 +114,7 @@ pub fn show_home(ui: &mut Ui, st: &mut AppState, out: &mut Vec<Action>) {
     let scroll_id = ("home", tab_id);
 
     page(ui, scroll_id, |ui, origin, width| {
-        let AppState { tabs, active, settings, icons, places, cut, context_menu, .. } = st;
+        let AppState { tabs, active, settings, icons, places, cut, context_menu, tool, preview, .. } = st;
         let tab = &mut tabs[*active];
         let at = |x: f32, y: f32| origin + vec2(x, y);
         let mut cells: Vec<Cell> = Vec::new();
@@ -182,8 +182,8 @@ pub fn show_home(ui: &mut Ui, st: &mut AppState, out: &mut Vec<Action>) {
             }
         }
 
-        let page = Page { tab_id, origin, cells: &cells, sections: &sections, height: y };
-        page.interact(ui, tab, context_menu.is_some(), out);
+        let page = Page { tab_id, origin, cells: &cells, sections: &sections, height: y, preview: settings.plugins.on(Plugin::QuickLook), previewing: preview.is_some() };
+        page.interact(ui, tab, context_menu.is_some() || tool.is_some(), out);
 
         // ── 標題 ──
         if section_title(ui, origin, 0.0, "快速存取", state.quick_closed) {
@@ -213,13 +213,13 @@ pub fn show_home(ui: &mut Ui, st: &mut AppState, out: &mut Vec<Action>) {
             {
                 if w > 0.0 {
                     let r = Rect::from_center_size(at(cx + w / 2.0, header_y), vec2(w, 24.0));
-                    text_clipped(ui, r, Align2::LEFT_CENTER, label, egui::FontId::proportional(14.0), theme::TEXT);
+                    text_clipped(ui, r, Align2::LEFT_CENTER, label, egui::FontId::proportional(14.0), theme::c().text);
                 }
             }
         }
         for (r, t) in notes {
-            let galley = ui.painter().layout(t.to_owned(), theme::body(), theme::TEXT_DIM, r.width());
-            ui.painter().galley(at(r.min.x, r.min.y), galley, theme::TEXT_DIM);
+            let galley = ui.painter().layout(t.to_owned(), theme::body(), theme::c().text_dim, r.width());
+            ui.painter().galley(at(r.min.x, r.min.y), galley, theme::c().text_dim);
         }
         page.paint(ui, tab, icons, cut, settings.show_extensions, &cols);
         y
@@ -235,7 +235,7 @@ pub fn show_this_pc(ui: &mut Ui, st: &mut AppState, out: &mut Vec<Action>) {
     let scroll_id = ("this_pc", tab_id);
 
     page(ui, scroll_id, |ui, origin, width| {
-        let AppState { tabs, active, settings, icons, places, cut, context_menu, .. } = st;
+        let AppState { tabs, active, settings, icons, places, cut, context_menu, tool, preview, .. } = st;
         let tab = &mut tabs[*active];
         let mut cells: Vec<Cell> = Vec::new();
         let mut sections = Vec::new();
@@ -259,8 +259,8 @@ pub fn show_this_pc(ui: &mut Ui, st: &mut AppState, out: &mut Vec<Action>) {
         y += 10.0;
         cells.iter_mut().for_each(|c| c.is_dir = true);
 
-        let page = Page { tab_id, origin, cells: &cells, sections: &sections, height: y };
-        page.interact(ui, tab, context_menu.is_some(), out);
+        let page = Page { tab_id, origin, cells: &cells, sections: &sections, height: y, preview: settings.plugins.on(Plugin::QuickLook), previewing: preview.is_some() };
+        page.interact(ui, tab, context_menu.is_some() || tool.is_some(), out);
 
         if has_folders && section_title(ui, origin, 0.0, "資料夾", state.folders_closed) {
             state.folders_closed ^= true;
@@ -292,7 +292,7 @@ pub(super) fn style_scrollbar(ui: &mut Ui) {
     s.interact_handle_opacity = 1.0;
     let w = &mut ui.visuals_mut().widgets;
     for v in [&mut w.inactive, &mut w.hovered, &mut w.active] {
-        v.fg_stroke.color = theme::SCROLLBAR;
+        v.fg_stroke.color = theme::c().scrollbar;
     }
 }
 
@@ -303,7 +303,8 @@ fn page(ui: &mut Ui, id: impl std::hash::Hash + std::fmt::Debug, add: impl FnOnc
     // 上下各留 16 點，如同原生捲軸兩端的箭頭空間
     let track = area.shrink2(vec2(0.0, 16.0_f32.min(area.height() / 4.0)));
     ScrollArea::vertical().id_salt(id).auto_shrink(false).scroll_bar_rect(track).show_viewport(ui, |ui, _| {
-        let origin = ui.max_rect().min;
+        // 原版的內容比面板左緣再往右 1px
+        let origin = ui.max_rect().min + vec2(1.0, 0.0);
         let h = add(ui, origin, area.width());
         ui.set_min_size(vec2(area.width(), h));
     });
@@ -373,10 +374,10 @@ impl Columns {
 fn chevron(ui: &Ui, rect: Rect, id: &str, closed: bool) -> bool {
     let resp = ui.interact(rect, Id::unique(("home_chevron", id)), Sense::click());
     if resp.hovered() {
-        ui.painter().rect_filled(rect, 4.0, theme::HOVER);
+        ui.painter().rect_filled(rect, 4.0, theme::c().hover);
     }
     let glyph = if closed { g::CHEVRON_RIGHT } else { g::CHEVRON_DOWN };
-    ui.painter().text(rect.center(), Align2::CENTER_CENTER, glyph, theme::glyph(14.0), theme::TEXT);
+    ui.painter().text(rect.center(), Align2::CENTER_CENTER, glyph, theme::glyph(14.0), theme::c().text);
     resp.clicked()
 }
 
@@ -388,23 +389,23 @@ fn section_title(ui: &Ui, origin: Pos2, y: f32, title: &str, closed: bool) -> bo
         Align2::LEFT_CENTER,
         title,
         theme::bold(14.0),
-        theme::TEXT,
+        theme::c().text,
     );
     let b = ui.interact(r.expand(4.0), Id::unique(("home_title", title)), Sense::click()).clicked();
     a || b
 }
 
 fn pill(ui: &Ui, min: Pos2, glyph: &str, label: &str, on: bool) -> (f32, bool) {
-    let color = if on { theme::ON_ACCENT } else { theme::TEXT };
+    let color = if on { theme::c().on_accent } else { theme::c().text };
     let galley = ui.painter().layout_no_wrap(label.to_owned(), egui::FontId::proportional(14.0), color);
     let w = (galley.size().x + 48.0).round();
     let rect = Rect::from_min_size(min, vec2(w, 31.0));
     let resp = ui.interact(rect, Id::unique(("home_pill", label)), Sense::click());
     let fill = match (on, resp.hovered()) {
-        (true, false) => theme::ACCENT,
-        (true, true) => theme::ACCENT.gamma_multiply(0.9),
-        (false, false) => theme::PILL,
-        (false, true) => Color32::from_rgb(0x33, 0x33, 0x33),
+        (true, false) => theme::c().accent,
+        (true, true) => theme::c().accent.gamma_multiply(0.9),
+        (false, false) => theme::c().pill,
+        (false, true) => theme::c().pill_hover,
     };
     ui.painter().rect_filled(rect, 15.5, fill);
     ui.painter().text(pos2(min.x + 20.0, rect.center().y), Align2::CENTER_CENTER, glyph, theme::glyph(16.0), color);
@@ -420,6 +421,10 @@ struct Page<'a> {
     cells: &'a [Cell<'a>],
     sections: &'a [Section],
     height: f32,
+    /// 空白鍵是快速預覽
+    preview: bool,
+    /// 預覽開著，不顯示提示
+    previewing: bool,
 }
 
 /// 拖曳是不是從這裡開始的（其他面板也可能放同型別的 payload）
@@ -470,7 +475,7 @@ impl Page<'_> {
             let sense = if c.item.draggable() { Sense::click_and_drag() } else { Sense::click() };
             let resp = ui.interact(rect, self.cell_id(i), sense);
             self.cell_input(&ctx, &resp, i, &tab.selection, out);
-            if !dragging {
+            if !dragging && !self.previewing {
                 resp.on_hover_text(c.path.display().to_string());
             }
         }
@@ -555,11 +560,13 @@ impl Page<'_> {
         // 放到資料夾上
         if c.is_dir
             && let Some(paths) = resp.dnd_hover_payload::<Vec<PathBuf>>()
-            && !paths.iter().any(|p| p == c.path)
-            && resp.dnd_release_payload::<Vec<PathBuf>>().is_some()
+            && super::sidebar::can_drop(&paths, c.path)
         {
             let copy = drop_copies(&paths, c.path, m);
-            out.push(Action::DropFiles { paths: paths.to_vec(), dest: c.path.to_path_buf(), copy });
+            crate::backend::drop::offer(copy);
+            if resp.dnd_release_payload::<Vec<PathBuf>>().is_some() {
+                out.push(Action::DropFiles { paths: paths.to_vec(), dest: c.path.to_path_buf(), copy });
+            }
         }
     }
 
@@ -611,7 +618,7 @@ impl Page<'_> {
                     ui.set_max_width(320.0);
                     ui.add(egui::Label::new(what).truncate());
                     if let Some(h) = hint {
-                        ui.colored_label(theme::ACCENT, h);
+                        ui.colored_label(theme::c().accent, h);
                     }
                 });
             },
@@ -649,6 +656,10 @@ impl Page<'_> {
         let mut cur = sel.focus.as_ref().and_then(|f| self.cells.iter().position(|c| c.path == f));
         for (key, m) in hits {
             if key == Key::Space {
+                if self.preview && m.is_none() && !sel.set.is_empty() {
+                    out.push(Action::TogglePreview);
+                    continue;
+                }
                 if let Some(i) = cur
                     && (m.command || !sel.contains(self.cells[i].path))
                 {
@@ -699,16 +710,16 @@ impl Page<'_> {
                 && pointer.is_some_and(|p| rect.contains(p) && clip.contains(p));
             let hovered = payload.is_none() && ctx.read_response(self.cell_id(i)).is_some_and(|r| r.hovered());
             let fill = match (selected || drop_here, hovered) {
-                (true, true) => Some(theme::SELECTED_HOVER),
-                (true, false) => Some(theme::SELECTED),
-                (false, true) => Some(theme::HOVER),
+                (true, true) => Some(theme::c().selected_hover),
+                (true, false) => Some(theme::c().selected),
+                (false, true) => Some(theme::c().hover),
                 _ => None,
             };
             if let Some(f) = fill {
                 ui.painter().rect_filled(rect, 4.0, f);
             }
             if tab.selection.focus.as_deref() == Some(c.path) && !selected {
-                ui.painter().rect_stroke(rect, 4.0, Stroke::new(1.0, theme::SCROLLBAR), StrokeKind::Inside);
+                ui.painter().rect_stroke(rect, 4.0, Stroke::new(1.0, theme::c().scrollbar), StrokeKind::Inside);
             }
             let alpha = if cut.contains(c.path) { 0.5 } else { 1.0 };
             match c.item {
@@ -735,22 +746,22 @@ fn line(ui: &Ui, x: f32, cy: f32, w: f32, text: &str, color: Color32) {
 }
 
 fn paint_quick(ui: &Ui, rect: Rect, q: &QuickItem, icons: &mut IconCache, ppp: f32, alpha: f32) {
-    let icon = Rect::from_center_size(pos2(rect.left() + 32.0, rect.center().y), Vec2::splat(48.0));
+    let icon = Rect::from_center_size(pos2(rect.left() + 32.0, rect.center().y + 2.0), Vec2::splat(48.0));
     let tex = icons.get(&IconKey::Path(q.path.clone()), (48.0 * ppp).round() as u32);
     paint_icon(ui, icon, tex, g::FOLDER, alpha);
     let x = rect.left() + 68.0;
     let w = rect.right() - x - 6.0;
     let top = rect.top();
-    line(ui, x, top + 16.5, w, &q.name, theme::TEXT);
+    line(ui, x, top + 16.5, w, &q.name, theme::c().text);
     // 原生檔案總管的說明文字固定截在約 118 點
-    line(ui, x, top + 32.5, w.min(118.0), &q.subtitle, theme::TEXT_DIM);
+    line(ui, x, top + 32.5, w.min(118.0), &q.subtitle, theme::c().text_dim);
     if q.pinned {
         ui.painter().text(
-            pos2(x + 9.0, top + 48.0),
+            pos2(x + 9.0, top + 49.0),
             Align2::CENTER_CENTER,
             g::PIN_FILL,
             theme::glyph(12.0),
-            theme::SCROLLBAR,
+            theme::c().scrollbar,
         );
     }
 }
@@ -763,14 +774,14 @@ fn paint_drive(ui: &Ui, rect: Rect, d: &Entry, icons: &mut IconCache, ppp: f32) 
     let w = rect.right() - x - 8.0;
     match &d.drive {
         Some(info) if info.total > 0 => {
-            line(ui, x, rect.top() + 17.0, w, &d.name, theme::TEXT);
+            line(ui, x, rect.top() + 17.0, w, &d.name, theme::c().text);
             let bar = Rect::from_min_size(pos2(x, rect.top() + 28.0), vec2(w.min(196.0), 14.0));
             capacity_bar(ui, bar, info);
-            line(ui, x, rect.top() + 53.0, w, &capacity_text(info), theme::TEXT_DIM);
+            line(ui, x, rect.top() + 53.0, w, &capacity_text(info), theme::c().text_dim);
         }
         _ => {
-            line(ui, x, rect.center().y - 8.0, w, &d.name, theme::TEXT);
-            line(ui, x, rect.center().y + 8.0, w, &d.type_name, theme::TEXT_DIM);
+            line(ui, x, rect.center().y - 8.0, w, &d.name, theme::c().text);
+            line(ui, x, rect.center().y + 8.0, w, &d.type_name, theme::c().text_dim);
         }
     }
 }
@@ -788,11 +799,11 @@ fn used_ratio(d: &DriveInfo) -> f32 {
 
 pub(super) fn capacity_bar(ui: &Ui, rect: Rect, d: &DriveInfo) {
     let used = used_ratio(d);
-    ui.painter().rect_filled(rect, 2.0, DRIVE_TRACK);
+    ui.painter().rect_filled(rect, 2.0, theme::c().drive_track);
     if used > 0.0 {
         let mut r = rect;
         r.set_width((rect.width() * used).max(2.0));
-        ui.painter().rect_filled(r, 2.0, if used > 0.9 { DRIVE_FULL } else { theme::ACCENT });
+        ui.painter().rect_filled(r, 2.0, if used > 0.9 { DRIVE_FULL } else { theme::c().accent });
     }
 }
 
@@ -814,12 +825,12 @@ fn paint_row(
     let (tex, fallback) = row_icon(r, is_dir, icons, (32.0 * ppp).round() as u32);
     paint_icon(ui, icon, tex, fallback, alpha);
     let w = cols.name_w - 44.0 - 12.0;
-    line(ui, x + 44.0, rect.top() + 14.5, w, shown_name(&r.name, is_dir, show_ext), theme::TEXT);
-    line(ui, x + 44.0, rect.top() + 30.5, w, &r.location, theme::TEXT_DIM);
+    line(ui, x + 44.0, rect.top() + 14.5, w, shown_name(&r.name, is_dir, show_ext), theme::c().text);
+    line(ui, x + 44.0, rect.top() + 30.5, w, &r.location, theme::c().text_dim);
     if cols.date_w > 0.0
         && let Some(t) = r.accessed
     {
-        line(ui, x0 + cols.date, rect.top() + 22.5, cols.date_w - 12.0, &format_date(t), theme::TEXT_DIM);
+        line(ui, x0 + cols.date, rect.top() + 22.5, cols.date_w - 12.0, &format_date(t), theme::c().text_dim);
     }
 }
 
@@ -945,11 +956,7 @@ fn is_double_click(ctx: &Context, cell: Id) -> bool {
 
 /// 放開時該複製還是移動：Ctrl 強制複製、Shift 強制移動，否則同磁碟移動、不同磁碟複製。
 fn drop_copies(paths: &[PathBuf], dest: &Path, m: Modifiers) -> bool {
-    if m.ctrl || m.command {
-        return true;
-    }
-    let root = |p: &Path| p.components().next().map(|c| c.as_os_str().to_ascii_lowercase());
-    !m.shift && !paths.iter().all(|p| root(p) == root(dest))
+    super::sidebar::drop_is_copy(paths, dest, m.ctrl || m.command, m.shift)
 }
 
 #[cfg(test)]

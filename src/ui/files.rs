@@ -15,6 +15,9 @@ use eframe::egui::{
 };
 
 use super::{paint_icon, text_clipped};
+use crate::backend::scan::Sizes;
+use crate::plugins::Plugin;
+use crate::tags::{self, Tags};
 use crate::backend::icons::IconCache;
 use crate::backend::listing::{format_date, format_size, format_size_kb};
 use crate::model::*;
@@ -338,18 +341,10 @@ fn wrap_name(text: &str, width: f32, max_lines: usize, mut glyph: impl FnMut(cha
 
 /// 拖放效果。None = 不可放；Some(true) = 複製；Some(false) = 移動。
 fn drop_effect(paths: &[PathBuf], dest: &Path, ctrl: bool, shift: bool) -> Option<bool> {
-    if paths.is_empty() || paths.iter().any(|p| dest.starts_with(p)) {
+    if !super::sidebar::can_drop(paths, dest) {
         return None;
     }
-    let drive = |p: &Path| p.components().next().map(|c| c.as_os_str().to_ascii_lowercase());
-    let same_drive = paths.iter().all(|p| drive(p) == drive(dest));
-    let copy = if ctrl {
-        true
-    } else if shift {
-        false
-    } else {
-        !same_drive
-    };
+    let copy = super::sidebar::drop_is_copy(paths, dest, ctrl, shift);
     // 移動到原本所在的資料夾等於沒動
     if !copy && paths.iter().all(|p| p.parent() == Some(dest)) {
         return None;
@@ -587,7 +582,17 @@ impl Default for FilesState {
 
 // ───────────── 每個 frame 的環境 ─────────────
 
+/// 插件要畫在項目上的資料
+#[derive(Clone, Copy)]
+struct Extra<'a> {
+    tags: &'a Tags,
+    sizes: &'a Sizes,
+    /// 快速預覽開著，提示會擋在它上面
+    previewing: bool,
+}
+
 struct Env<'a> {
+    extra: Extra<'a>,
     tab: &'a Tab,
     settings: &'a Settings,
     cut: &'a HashSet<PathBuf>,
@@ -686,13 +691,14 @@ pub fn show(ui: &mut Ui, st: &mut AppState, out: &mut Vec<Action>) {
     let mut guard = shared.lock().unwrap_or_else(|e| e.into_inner());
     let fs = &mut *guard;
 
-    let menu_open = st.context_menu.is_some();
+    let menu_open = st.context_menu.is_some() || st.tool.is_some();
+    let extra = Extra { tags: &st.tags, sizes: &st.sizes, previewing: st.preview.is_some() };
     let AppState { tabs, active, settings, icons, cut, .. } = st;
     let tab = &mut tabs[*active];
     let mut rename = tab.rename.take();
     let scroll_to = tab.scroll_to.take();
 
-    let leftover = frame(ui, &ctx, fs, tab, settings, icons, cut, menu_open, rename.as_mut(), scroll_to, out);
+    let leftover = frame(ui, &ctx, fs, tab, settings, icons, cut, extra, menu_open, rename.as_mut(), scroll_to, out);
 
     tab.scroll_to = leftover;
     tab.rename = rename;
@@ -708,6 +714,7 @@ fn frame(
     settings: &Settings,
     icons: &mut IconCache,
     cut: &HashSet<PathBuf>,
+    extra: Extra,
     menu_open: bool,
     rename: Option<&mut RenameState>,
     scroll_to: Option<PathBuf>,
@@ -770,6 +777,7 @@ fn frame(
         tab,
         settings,
         cut,
+        extra,
         layout,
         view: tab.view,
         cols,
@@ -840,7 +848,7 @@ fn frame(
         style.spacing.scroll.fade.strength = 0.0;
         style.spacing.scroll.dormant_handle_opacity = 1.0;
         style.spacing.scroll.active_handle_opacity = 1.0;
-        style.visuals.widgets.inactive.fg_stroke.color = theme::SCROLLBAR;
+        style.visuals.widgets.inactive.fg_stroke.color = theme::c().scrollbar;
     }
     let mut scroll = ScrollArea::new([details || flow == Flow::Columns, flow == Flow::Rows])
         .id_salt(("files", tab.id))
@@ -902,7 +910,9 @@ fn frame(
     }
     messages(ui, fs, tab, body, now);
     drag_and_drop(ui, fs, &env, icons, &resp, body, offset, out);
-    tooltip(ui, fs, &env, &resp, body, offset, now);
+    if !extra.previewing {
+        tooltip(ui, fs, &env, &resp, body, offset, now);
+    }
     if kbd_ok {
         accept_ime(ctx, fs, body);
     }
@@ -965,6 +975,8 @@ fn keyboard(
     if !typing {
         fs.typed.clear();
     }
+    let preview = env.settings.plugins.on(Plugin::QuickLook) && !tab.selection.set.is_empty();
+    let mut look = false;
     let mut navs: Vec<(Option<Nav>, Modifiers)> = Vec::new();
     let mut text = String::new();
     ctx.input_mut(|i| {
@@ -979,6 +991,10 @@ fn keyboard(
                     Key::PageDown => Nav::PageDown,
                     Key::Home => Nav::Home,
                     Key::End => Nav::End,
+                    Key::Space if !typing && modifiers.is_none() && preview => {
+                        look = true;
+                        return false;
+                    }
                     Key::Space if !typing || modifiers.ctrl => {
                         navs.push((None, *modifiers));
                         return false;
@@ -992,6 +1008,11 @@ fn keyboard(
                 text.push_str(t);
                 true
             }
+            // 中文輸入法有時會把空白鍵吃掉，改成送出一個空白
+            Event::Ime(ImeEvent::Commit(t)) if !typing && preview && matches!(t.as_str(), " " | "\u{3000}") => {
+                look = true;
+                false
+            }
             Event::Ime(ImeEvent::Commit(t)) => {
                 fs.preedit.clear();
                 text.push_str(t);
@@ -1004,6 +1025,9 @@ fn keyboard(
             _ => true,
         });
     });
+    if look {
+        out.push(Action::TogglePreview);
+    }
     if !typing && text.trim().is_empty() {
         text.clear();
     }
@@ -1075,7 +1099,7 @@ fn accept_ime(ctx: &Context, fs: &FilesState, body: Rect) {
     });
     if !fs.preedit.is_empty() {
         let p = ctx.layer_painter(LayerId::new(Order::Foreground, Id::unique("files_preedit")));
-        bubble(&p, cursor.min, &fs.preedit, theme::TEXT);
+        bubble(&p, cursor.min, &fs.preedit, theme::c().text);
     }
 }
 
@@ -1083,8 +1107,8 @@ fn accept_ime(ctx: &Context, fs: &FilesState, body: Rect) {
 fn bubble(p: &Painter, at: Pos2, text: &str, color: Color32) -> Rect {
     let galley = p.layout_no_wrap(text.to_owned(), theme::body(), color);
     let r = Rect::from_min_size(at, galley.size() + vec2(16.0, 10.0));
-    p.rect_filled(r, 4.0, theme::MENU);
-    p.rect_stroke(r, 4.0, Stroke::new(1.0, theme::MENU_LINE), StrokeKind::Inside);
+    p.rect_filled(r, 4.0, theme::c().menu);
+    p.rect_stroke(r, 4.0, Stroke::new(1.0, theme::c().menu_line), StrokeKind::Inside);
     p.galley(r.min + vec2(8.0, 5.0), galley, color);
     r
 }
@@ -1343,27 +1367,27 @@ fn paint(
         if let Some(h) = s.header.map(|h| h.translate(off)).filter(|h| h.intersects(body)) {
             let hot = idle && resp.hovered() && pointer.is_some_and(|p| h.contains(p));
             if hot {
-                ui.painter().rect_filled(h.shrink2(vec2(0.0, 3.0)), 4.0, theme::HOVER);
+                ui.painter().rect_filled(h.shrink2(vec2(0.0, 3.0)), 4.0, theme::c().hover);
             }
             let glyph = if s.collapsed { g::CHEVRON_RIGHT } else { g::CHEVRON_DOWN };
             let y = h.center().y;
-            ui.painter().text(pos2(h.min.x + 14.0, y), Align2::CENTER_CENTER, glyph, theme::glyph(10.0), theme::TEXT);
+            ui.painter().text(pos2(h.min.x + 14.0, y), Align2::CENTER_CENTER, glyph, theme::glyph(10.0), theme::c().text);
             let label = ui.painter().text(
                 pos2(h.min.x + 28.0, y),
                 Align2::LEFT_CENTER,
                 &tab.groups[k].label,
                 theme::bold(12.0),
-                theme::TEXT,
+                theme::c().text,
             );
             let count = ui.painter().text(
                 pos2(label.max.x + 6.0, y),
                 Align2::LEFT_CENTER,
                 format!("({})", s.end - s.start),
                 theme::body(),
-                theme::TEXT_DIM,
+                theme::c().text_dim,
             );
             if count.max.x + 12.0 < h.max.x {
-                ui.painter().hline(count.max.x + 10.0..=h.max.x - 6.0, y, Stroke::new(1.0, theme::LINE_SOFT));
+                ui.painter().hline(count.max.x + 10.0..=h.max.x - 6.0, y, Stroke::new(1.0, theme::c().line_soft));
             }
         }
     }
@@ -1381,8 +1405,8 @@ fn paint(
         && let Some(p) = ui.ctx().input(|i| i.pointer.interact_pos())
     {
         let r = Rect::from_two_pos(b.start + off, p);
-        ui.painter().rect_filled(r, 2.0, theme::ACCENT.gamma_multiply(0.18));
-        ui.painter().rect_stroke(r, 2.0, Stroke::new(1.0, theme::ACCENT), StrokeKind::Inside);
+        ui.painter().rect_filled(r, 2.0, theme::c().accent.gamma_multiply(0.18));
+        ui.painter().rect_stroke(r, 2.0, Stroke::new(1.0, theme::c().accent), StrokeKind::Inside);
     }
 
     // 即使捲出畫面也要持續畫編輯框，否則會失去焦點
@@ -1426,9 +1450,9 @@ fn paint_item(
         r.shrink2(vec2(0.0, 0.5))
     };
     let fill = match (selected, hovered) {
-        (true, true) => theme::SELECTED_HOVER,
-        (true, false) => theme::SELECTED,
-        (false, true) => theme::HOVER,
+        (true, true) => theme::c().selected_hover,
+        (true, false) => theme::c().selected,
+        (false, true) => theme::c().hover,
         _ => Color32::TRANSPARENT,
     };
     let p = ui.painter();
@@ -1436,7 +1460,7 @@ fn paint_item(
         p.rect_filled(bg, 4.0, fill);
     }
     if fs.kbd && env.tab.selection.focus.as_ref() == Some(&e.path) {
-        p.rect_stroke(bg, 4.0, Stroke::new(1.0, theme::TEXT_DIM), StrokeKind::Inside);
+        p.rect_stroke(bg, 4.0, Stroke::new(1.0, theme::c().text_dim), StrokeKind::Inside);
     }
 
     // 圖示。小圖示用類型圖示即可，縮圖在 16px 看不出內容
@@ -1456,7 +1480,17 @@ fn paint_item(
     }
     paint_icon(ui, icon_rect, tex, if e.is_dir() { g::FOLDER } else { g::FILE }, alpha);
 
-    let (c0, c1) = (theme::TEXT, theme::TEXT_DIM);
+    if env.settings.plugins.on(Plugin::Tags)
+        && let Some(c) = env.extra.tags.get(&e.path)
+    {
+        // 小圖示旁邊放不下，疊在圖示右下角，外圈用背景色隔開
+        let r = if size >= 32.0 { 5.0 } else { 3.5 };
+        let at = icon_rect.right_bottom() - vec2(r * 0.6, r * 0.6);
+        p.circle_filled(at, r + 1.0, theme::c().bg);
+        p.circle_filled(at, r, tags::COLORS[c].1);
+    }
+
+    let (c0, c1) = (theme::c().text, theme::c().text_dim);
     let left = Align2::LEFT_CENTER;
     if env.is_icons() {
         if !renaming {
@@ -1477,7 +1511,13 @@ fn paint_item(
                     let cell = Rect::from_min_max(pos2(x + 8.0, r.min.y), pos2(x + w - 8.0, r.max.y));
                     if c != Col::Name {
                         let align = if c == Col::Size { Align2::RIGHT_CENTER } else { left };
-                        text_clipped(ui, cell, align, &cell_text(e, c, true), theme::body(), c1);
+                        let text = match (c, e.kind) {
+                            (Col::Size, EntryKind::Folder) if env.settings.plugins.on(Plugin::FolderSize) => {
+                                env.extra.sizes.get(&e.path).map(|t| format_size_kb(t.bytes)).unwrap_or_default()
+                            }
+                            _ => cell_text(e, c, true),
+                        };
+                        text_clipped(ui, cell, align, &text, theme::body(), c1);
                     }
                     x += w;
                 }
@@ -1505,7 +1545,7 @@ fn paint_item(
                 if let Some(s) = e.size.filter(|_| !e.is_dir()) {
                     text_clipped(ui, line(right), left, &format!("大小: {}", format_size(s)), theme::body(), c1);
                 }
-                p.hline(r.x_range(), r.max.y - 0.5, Stroke::new(1.0, theme::LINE_SOFT));
+                p.hline(r.x_range(), r.max.y - 0.5, Stroke::new(1.0, theme::c().line_soft));
             }
             _ => {}
         }
@@ -1520,11 +1560,11 @@ fn paint_item(
 fn checkbox(p: &Painter, r: Rect, on: bool, hot: bool) {
     let r = r.shrink(1.0);
     if on {
-        p.rect_filled(r, 3.0, theme::ACCENT);
-        p.text(r.center(), Align2::CENTER_CENTER, g::CHECK, theme::glyph(10.0), theme::ON_ACCENT);
+        p.rect_filled(r, 3.0, theme::c().accent);
+        p.text(r.center(), Align2::CENTER_CENTER, g::CHECK, theme::glyph(10.0), theme::c().on_accent);
     } else {
-        p.rect_filled(r, 3.0, theme::BG);
-        let c = if hot { theme::TEXT } else { theme::SCROLLBAR };
+        p.rect_filled(r, 3.0, theme::c().bg);
+        let c = if hot { theme::c().text } else { theme::c().scrollbar };
         p.rect_stroke(r, 3.0, Stroke::new(1.0, c), StrokeKind::Inside);
     }
 }
@@ -1590,8 +1630,8 @@ fn rename_box(
     fs.rename_composing = composing;
 
     let filter = EventFilter { tab: true, horizontal_arrows: true, vertical_arrows: true, escape: false };
-    let bg = Color32::from_rgb(0x1f, 0x1f, 0x1f);
-    let frame = egui::Frame::NONE.fill(bg).stroke(Stroke::new(1.0, theme::ACCENT)).inner_margin(egui::Margin::symmetric(3, 2));
+    let bg = theme::c().edit;
+    let frame = egui::Frame::NONE.fill(bg).stroke(Stroke::new(1.0, theme::c().accent)).inner_margin(egui::Margin::symmetric(3, 2));
     let icons = env.is_icons();
     let text_w = measure(ui, &r.text, &theme::body());
     let edit = if icons { TextEdit::multiline(&mut r.text).desired_rows(1) } else { TextEdit::singleline(&mut r.text) };
@@ -1642,7 +1682,7 @@ fn rename_box(
 fn header(ui: &mut Ui, fs: &mut FilesState, env: &Env, rect: Rect, scroll_x: f32, out: &mut Vec<Action>) {
     let tab = env.tab;
     let painter = ui.painter_at(rect);
-    painter.rect_filled(rect, 0.0, theme::BG);
+    painter.rect_filled(rect, 0.0, theme::c().bg);
     let mut x = rect.min.x + PAD - scroll_x;
     let check = env.settings.checkboxes;
     let mut grips = vec![];
@@ -1656,22 +1696,22 @@ fn header(ui: &mut Ui, fs: &mut FilesState, env: &Env, rect: Rect, scroll_x: f32
         }
         let resp = ui.interact(clip, ui.scope_id().with(("files_col", c as usize)), Sense::CLICK);
         if resp.hovered() {
-            let fill = if resp.is_pointer_button_down_on() { theme::PRESSED } else { theme::HOVER };
+            let fill = if resp.is_pointer_button_down_on() { theme::c().pressed } else { theme::c().hover };
             painter.rect_filled(cell.shrink2(vec2(1.0, 2.0)), 4.0, fill);
         }
         let indent = if c == Col::Name && check { 28.0 } else { 8.0 };
         let text = Rect::from_min_max(pos2(cell.min.x + indent, rect.min.y + 3.0), pos2(cell.max.x - 8.0, rect.max.y));
         let galley = {
-            let mut job = egui::text::LayoutJob::simple_singleline(c.label().into(), theme::body(), theme::TEXT);
+            let mut job = egui::text::LayoutJob::simple_singleline(c.label().into(), theme::body(), theme::c().text);
             job.wrap = egui::text::TextWrapping::truncate_at_width(text.width().max(0.0));
             painter.layout_job(job)
         };
-        painter.galley(Align2::LEFT_CENTER.align_size_within_rect(galley.size(), text).min, galley, theme::TEXT);
+        painter.galley(Align2::LEFT_CENTER.align_size_within_rect(galley.size(), text).min, galley, theme::c().text);
         if c.sort() == Some(tab.sort) {
             let glyph = if tab.ascending { g::CHEVRON_UP } else { g::CHEVRON_DOWN };
-            painter.text(pos2(cell.center().x, rect.min.y + 5.0), Align2::CENTER_CENTER, glyph, theme::glyph(7.0), theme::TEXT_DIM);
+            painter.text(pos2(cell.center().x, rect.min.y + 5.0), Align2::CENTER_CENTER, glyph, theme::glyph(7.0), theme::c().text_dim);
         }
-        painter.vline(cell.max.x - 0.5, rect.min.y + 6.0..=rect.max.y - 6.0, Stroke::new(1.0, theme::LINE_SOFT));
+        painter.vline(cell.max.x - 0.5, rect.min.y + 6.0..=rect.max.y - 6.0, Stroke::new(1.0, theme::c().line_soft));
         if resp.clicked()
             && let Some(k) = c.sort()
         {
@@ -1697,7 +1737,7 @@ fn header(ui: &mut Ui, fs: &mut FilesState, env: &Env, rect: Rect, scroll_x: f32
         let resp = ui.interact(r, ui.scope_id().with(("files_grip", c as usize)), Sense::CLICK | Sense::DRAG);
         if resp.hovered() || resp.dragged() {
             ui.ctx().set_cursor_icon(CursorIcon::ResizeHorizontal);
-            painter.vline(edge - 0.5, rect.min.y + 4.0..=rect.max.y - 4.0, Stroke::new(1.0, theme::SCROLLBAR));
+            painter.vline(edge - 0.5, rect.min.y + 4.0..=rect.max.y - 4.0, Stroke::new(1.0, theme::c().scrollbar));
         }
         // 剛點過別處時 egui 會把第二下算成三連擊
         if resp.double_clicked() || resp.triple_clicked() {
@@ -1752,19 +1792,19 @@ fn messages(ui: &Ui, fs: &FilesState, tab: &Tab, body: Rect, now: f64) {
         let mut job = egui::text::LayoutJob::simple(
             text.to_owned(),
             theme::body(),
-            if tab.error.is_some() { theme::ERROR } else { theme::TEXT_DIM },
+            if tab.error.is_some() { theme::c().error } else { theme::c().text_dim },
             (body.width() - 40.0).max(80.0),
         );
         job.halign = Align::Center;
         let galley = ui.painter().layout_job(job);
-        ui.painter_at(body).galley(pos2(body.center().x, body.min.y + 24.0), galley, theme::TEXT_DIM);
+        ui.painter_at(body).galley(pos2(body.center().x, body.min.y + 24.0), galley, theme::c().text_dim);
     } else if tab.loading && waited > 0.3 {
         // 不定長度的進度條
         let t = (now * 0.7).fract() as f32;
         let w = body.width();
         let (a, b) = ((t * 1.4 - 0.4).max(0.0), (t * 1.4).min(1.0));
         let bar = Rect::from_min_max(pos2(body.min.x + a * w, body.min.y), pos2(body.min.x + b * w, body.min.y + 2.0));
-        ui.painter().rect_filled(bar, 1.0, theme::ACCENT);
+        ui.painter().rect_filled(bar, 1.0, theme::c().accent);
         ui.ctx().request_repaint_after_secs(0.03);
     }
 }
@@ -1825,9 +1865,10 @@ fn drag_and_drop(
             if let Some((_, r)) = over {
                 let r = r.translate(origin);
                 let p = ui.painter_at(body);
-                p.rect_filled(r, 4.0, theme::ACCENT.gamma_multiply(0.15));
-                p.rect_stroke(r, 4.0, Stroke::new(1.0, theme::ACCENT), StrokeKind::Inside);
+                p.rect_filled(r, 4.0, theme::c().accent.gamma_multiply(0.15));
+                p.rect_stroke(r, 4.0, Stroke::new(1.0, theme::c().accent), StrokeKind::Inside);
             }
+            crate::backend::drop::offer(copy);
             drop = Some((d, name, copy));
         }
     }
@@ -1849,7 +1890,7 @@ fn drag_and_drop(
     let lp = ctx.layer_painter(layer);
     let first = paths.first().and_then(|f| index_of(env.tab, f)).map(|i| env.tab.visible_entry(i));
     let r = Rect::from_center_size(p + vec2(0.0, -20.0), Vec2::splat(48.0));
-    lp.rect_filled(r.expand(4.0), 4.0, theme::SELECTED.gamma_multiply(0.7));
+    lp.rect_filled(r.expand(4.0), 4.0, theme::c().selected.gamma_multiply(0.7));
     if let Some(e) = first {
         let px = (48.0 * ctx.pixels_per_point()).round() as u32;
         let tex = icons.for_entry(e, px, true);
@@ -1859,16 +1900,16 @@ fn drag_and_drop(
     }
     if paths.len() > 1 {
         let text = paths.len().to_string();
-        let galley = lp.layout_no_wrap(text, theme::bold(12.0), theme::ON_ACCENT);
+        let galley = lp.layout_no_wrap(text, theme::bold(12.0), theme::c().on_accent);
         let b = Rect::from_center_size(r.center(), galley.size() + vec2(10.0, 4.0));
-        lp.rect_filled(b, 2.0, theme::ACCENT);
-        lp.galley(b.min + vec2(5.0, 2.0), galley, theme::ON_ACCENT);
+        lp.rect_filled(b, 2.0, theme::c().accent);
+        lp.galley(b.min + vec2(5.0, 2.0), galley, theme::c().on_accent);
     }
     if let Some((_, name, copy)) = &drop {
         let text = if *copy { format!("+ 複製到 {name}") } else { format!("→ 移動到 {name}") };
-        let w = lp.layout_no_wrap(text.clone(), theme::body(), theme::TEXT).size().x + 16.0;
+        let w = lp.layout_no_wrap(text.clone(), theme::body(), theme::c().text).size().x + 16.0;
         let at = pos2((p.x + 14.0).min(window.max.x - w - 4.0), (p.y + 18.0).min(window.max.y - 34.0));
-        bubble(&lp, at, &text, theme::TEXT);
+        bubble(&lp, at, &text, theme::c().text);
     }
 }
 
