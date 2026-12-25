@@ -26,6 +26,8 @@ fn main() -> eframe::Result {
     let mut viewport = ViewportBuilder::default()
         .with_title("檔案總管")
         .with_decorations(false)
+        // 圖示由 backend/window.rs 從執行檔載入，這裡只是不用 eframe 的預設圖
+        .with_icon(eframe::egui::IconData::default())
         // 拖放由 backend/drop.rs 自己接收，才知道放開的位置
         .with_drag_and_drop(false)
         .with_min_inner_size(vec2(520.0, 360.0))

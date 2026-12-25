@@ -11,6 +11,7 @@ use eframe::egui::{
 use super::chrome::menu::{self, Item};
 use super::chrome::pic::Pic;
 use super::{paint_icon, text_clipped};
+use crate::backend::places::network_drive;
 use crate::backend::zipfs;
 use crate::model::{Action, AppState, IconKey, Location};
 use crate::theme::{self, g};
@@ -289,7 +290,22 @@ fn row_menu(resp: &Response, n: &Node, st: &AppState, s: &mut State, out: &mut V
         if let Some(open) = n.expanded {
             toggle = row(ui, Pic::None, if open { "摺疊" } else { "展開" });
         }
+        if matches!(n.loc, Location::ThisPc | Location::Network) {
+            menu::separator(ui);
+            if row(ui, Pic::Glyph(g::MAP_DRIVE), "連線網路磁碟機…") {
+                out.push(Action::ConnectDrive(None));
+            }
+            if row(ui, Pic::Glyph(g::UNMAP_DRIVE), "中斷網路磁碟機連線…") {
+                out.push(Action::DisconnectDrive(None));
+            }
+        }
         if let Some(p) = n.loc.path() {
+            if let Some(c) = network_drive(p).filter(|_| p.parent().is_none()) {
+                menu::separator(ui);
+                if row(ui, Pic::Glyph(g::UNMAP_DRIVE), "中斷連線") {
+                    out.push(Action::DisconnectDrive(Some(c)));
+                }
+            }
             menu::separator(ui);
             if st.places.is_pinned(p) {
                 if row(ui, Pic::Glyph(g::UNPIN), "從快速存取取消釘選") {

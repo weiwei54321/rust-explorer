@@ -32,7 +32,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 use windows::core::{GUID, HSTRING, Interface, PCSTR, PWSTR};
 
-use super::zipfs;
+use super::{netdrive, zipfs};
 use super::listing::{self, lock};
 use crate::model::{DriveInfo, Entry, EntryKind, Location};
 
@@ -252,6 +252,11 @@ pub fn is_protected(p: &Path) -> bool {
             .any(|k| known_folder(k).is_some_and(|d| d == p))
 }
 
+/// 網路磁碟機的代號；UNC 路徑與其他磁碟回傳 None
+pub fn network_drive(p: &Path) -> Option<char> {
+    listing::drive_letter(p).filter(|&c| drive_type(c) == DRIVE_REMOTE)
+}
+
 /// UNC 或網路磁碟機：可能很慢或離線，UI 執行緒不可碰
 pub fn is_remote(p: &Path) -> bool {
     match listing::drive_letter(p) {
@@ -292,6 +297,11 @@ fn drive_entry(letter: char, kind: u32, probe: bool) -> Option<Entry> {
         } else if kind == DRIVE_REMOVABLE {
             return None;
         }
+    }
+    if kind == DRIVE_REMOTE
+        && let Some(share) = netdrive::label(letter)
+    {
+        label = share;
     }
     if label.is_empty() {
         label = type_name.to_owned();

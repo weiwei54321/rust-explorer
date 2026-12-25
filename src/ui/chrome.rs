@@ -1129,6 +1129,11 @@ fn more_menu(ui: &mut Ui, st: &AppState, can: &Can, compact: bool, out: &mut Vec
         }
         menu::separator(ui);
     }
+    if matches!(st.tab().location, Location::ThisPc | Location::Network) {
+        row(ui, Pic::Glyph(g::MAP_DRIVE), "連線網路磁碟機…", "", true, Action::ConnectDrive(None));
+        row(ui, Pic::Glyph(g::UNMAP_DRIVE), "中斷網路磁碟機連線…", "", true, Action::DisconnectDrive(None));
+        menu::separator(ui);
+    }
     row(ui, Pic::Glyph(g::UNDO), "復原", "Ctrl+Z", st.ops.can_undo(), Action::Undo);
     row(ui, Pic::Glyph(g::REDO), "重做", "Ctrl+Y", st.ops.can_redo(), Action::Redo);
     menu::separator(ui);

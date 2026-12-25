@@ -331,7 +331,7 @@ fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
 }
 
 /// 在目前執行緒初始化 OLE（STA）後執行。
-fn sta<R>(f: impl FnOnce() -> R) -> R {
+pub(super) fn sta<R>(f: impl FnOnce() -> R) -> R {
     let ok = unsafe { OleInitialize(None).is_ok() };
     let r = f();
     if ok {

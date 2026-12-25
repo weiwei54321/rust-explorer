@@ -470,6 +470,10 @@ pub enum Action {
     Extract(PathBuf),
     Share,
     Properties(Vec<PathBuf>),
+    /// 連線網路磁碟機；可帶要連線的共用資料夾
+    ConnectDrive(Option<PathBuf>),
+    /// 中斷網路磁碟機；None = 從清單挑
+    DisconnectDrive(Option<char>),
     Undo,
     Redo,
     /// 拖放：copy=false 為移動
