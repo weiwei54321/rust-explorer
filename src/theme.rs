@@ -252,6 +252,8 @@ pub mod g {
     pub const SELECT_ALL: &str = "\u{E8B3}";
     pub const THIS_PC: &str = "\u{E977}";
     pub const DRIVE: &str = "\u{EDA2}";
+    pub const MAP_DRIVE: &str = "\u{E8CE}";
+    pub const UNMAP_DRIVE: &str = "\u{E8CD}";
     pub const NETWORK: &str = "\u{E968}";
     pub const PICTURE: &str = "\u{E91B}";
     pub const EYE: &str = "\u{E890}";

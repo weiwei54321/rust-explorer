@@ -7,12 +7,13 @@ use std::sync::{Mutex, OnceLock};
 use eframe::egui::Context;
 use windows::Win32::Foundation::*;
 use windows::Win32::Graphics::Gdi::*;
+use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Registry::{HKEY_CURRENT_USER, RRF_RT_REG_DWORD, RegGetValueW};
 use windows::Win32::UI::Controls::WM_MOUSELEAVE;
 use windows::Win32::UI::Input::KeyboardAndMouse::{TME_LEAVE, TME_NONCLIENT, TRACKMOUSEEVENT, TrackMouseEvent};
 use windows::Win32::UI::Shell::*;
 use windows::Win32::UI::WindowsAndMessaging::*;
-use windows::core::{PCSTR, w};
+use windows::core::{PCSTR, PCWSTR, w};
 
 use super::listing::lock;
 
@@ -47,8 +48,23 @@ pub fn install(h: isize, ctx: &Context, light: bool) {
     let _ = CTX.set(ctx.clone());
     if h != 0 {
         unsafe { _ = SetWindowSubclass(hwnd(h), Some(frame_proc), 1, 0) };
+        set_icon(hwnd(h));
     }
     style(h, light);
+}
+
+/// 執行檔裡的圖示（build.rs 嵌入，編號 1）；工作列與 Alt+Tab 用大的，其他地方用小的。
+fn set_icon(h: HWND) {
+    unsafe {
+        let Ok(module) = GetModuleHandleW(None) else { return };
+        for (kind, cx, cy) in [(ICON_BIG, SM_CXICON, SM_CYICON), (ICON_SMALL, SM_CXSMICON, SM_CYSMICON)] {
+            let id = PCWSTR(1 as *const u16);
+            let (w, h_px) = (GetSystemMetrics(cx), GetSystemMetrics(cy));
+            if let Ok(icon) = LoadImageW(Some(module.into()), id, IMAGE_ICON, w, h_px, LR_SHARED) {
+                SendMessageW(h, WM_SETICON, Some(WPARAM(kind as usize)), Some(LPARAM(icon.0 as isize)));
+            }
+        }
+    }
 }
 
 /// Win11 圓角、邊框與選單顏色；切換主題時重新呼叫。

@@ -465,6 +465,14 @@ impl Page<'_> {
         if (bg.clicked() || bg.secondary_clicked()) && !tab.selection.set.is_empty() {
             out.push(Action::SelectNone);
         }
+        // 「本機」的空白處可以連線網路磁碟機；常用頁跟原版一樣沒有背景選單
+        if bg.secondary_clicked() && tab.location == Location::ThisPc {
+            out.push(Action::ShowMenu(ContextMenu {
+                pos: bg.interact_pointer_pos().or(ctx.pointer_latest_pos()).unwrap_or(bg.rect.center()),
+                target: MenuTarget::Background,
+                opened_frame: ctx.cumulative_frame_nr(),
+            }));
+        }
 
         let clip = ui.clip_rect();
         for (i, c) in self.cells.iter().enumerate() {

@@ -3,6 +3,7 @@ pub mod drop;
 pub mod hash;
 pub mod icons;
 pub mod listing;
+pub mod netdrive;
 pub mod ops;
 pub mod picture;
 pub mod places;

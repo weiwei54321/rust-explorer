@@ -3,6 +3,7 @@
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{Receiver, Sender, channel};
+use std::time::Duration;
 
 use eframe::egui::{
     self, Align2, CentralPanel, Context, CursorIcon, Event, Frame, Id, Key, Modifiers, Order,
@@ -14,7 +15,7 @@ use crate::backend::icons::IconCache;
 use crate::backend::listing::{self, Arrange, LoadMsg, Watcher};
 use crate::backend::ops::{self, NativeMenuResult, OpEvent, OpKind, Ops};
 use crate::backend::places::{self, Places};
-use crate::backend::{drop, window, zipfs};
+use crate::backend::{drop, netdrive, window, zipfs};
 use crate::model::*;
 use crate::plugins::{Plugin, Tool};
 use crate::settings::Settings;
@@ -29,6 +30,10 @@ enum Job {
     OpenFiles(Vec<PathBuf>),
     /// 第二個值是開始時的剪貼簿編號
     CopyFiles(Vec<PathBuf>, u32),
+    /// 連上了這個網路磁碟機
+    DriveConnected(char),
+    /// 網路磁碟機有變動，或使用者取消了
+    DrivesChanged,
     Failed(String),
 }
 
@@ -772,6 +777,26 @@ impl App {
             Action::Open(paths) => self.open(ctx, paths),
             Action::OpenWith(p) => ops::open_with(hwnd, &p),
             Action::OpenTerminal(p) => ops::open_terminal(&p),
+            Action::ConnectDrive(share) => self.background(ctx, move || match netdrive::connect(hwnd, share.as_deref()) {
+                Ok(Some(c)) => Job::DriveConnected(c),
+                Ok(None) => Job::DrivesChanged,
+                Err(m) => Job::Failed(m),
+            }),
+            Action::DisconnectDrive(drive) => {
+                // 正在看的資料夾有監看，會被 Windows 當成還在使用，所以先離開
+                let here = self.st.tab().location.full_path().and_then(|p| places::network_drive(&p));
+                let leave = here.is_some() && here == drive;
+                if leave {
+                    self.st.preview = None;
+                    self.navigate(ctx, Location::ThisPc);
+                }
+                self.background(ctx, move || {
+                    if leave {
+                        std::thread::sleep(Duration::from_millis(300));
+                    }
+                    netdrive::disconnect(hwnd, drive).map_or_else(Job::Failed, |_| Job::DrivesChanged)
+                });
+            }
             Action::RevealInFolder(p) => {
                 if let Some(d) = p.parent().map(Path::to_path_buf) {
                     self.navigate_select(ctx, Location::Path(d), vec![p]);
@@ -1073,6 +1098,11 @@ impl App {
                     self.toast(ctx, "無法存取剪貼簿", true);
                 }
             }
+            Job::DriveConnected(c) => {
+                self.st.places.drives_plugged();
+                self.open_tab(ctx, Location::Path(PathBuf::from(format!("{c}:\\"))));
+            }
+            Job::DrivesChanged => self.st.places.drives_plugged(),
             Job::Failed(m) => self.toast(ctx, m, true),
         }
     }

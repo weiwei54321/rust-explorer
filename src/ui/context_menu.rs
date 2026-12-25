@@ -78,6 +78,12 @@ struct Info {
     paths: Vec<PathBuf>,
     dirs: usize,
     has_drive: bool,
+    /// 目標是網路磁碟機的根目錄
+    net_drive: Option<char>,
+    /// 目標是網路上的共用資料夾
+    share: Option<PathBuf>,
+    /// 在「本機」或「網路」頁面
+    drives_page: bool,
     /// 目標在目前的清單裡（才能就地重新命名）
     listed: bool,
     pinned: bool,
@@ -172,6 +178,12 @@ fn for_items(i: &Info) -> Menu {
         } else {
             Item::cmd(g::PIN, "釘選到快速存取", "", Action::Pin(d.clone()))
         });
+    }
+    if let Some(p) = &i.share {
+        v.push(Item::cmd(g::MAP_DRIVE, "連線網路磁碟機…", "", Action::ConnectDrive(Some(p.clone()))));
+    }
+    if let Some(c) = i.net_drive {
+        v.push(Item::cmd(g::UNMAP_DRIVE, "中斷連線", "", Action::DisconnectDrive(Some(c))));
     }
     if let Some(f) = &file {
         v.push(if i.favorite {
@@ -281,6 +293,11 @@ fn background(i: &Info) -> Menu {
     v.push(Item::cmd(g::PASTE, "貼上", "Ctrl+V", Action::Paste).on(i.can_paste && i.dir.is_some()));
     v.push(Item::cmd(g::UNDO, "復原", "Ctrl+Z", Action::Undo).on(i.can_undo));
     v.push(Item::cmd(g::REDO, "重做", "Ctrl+Y", Action::Redo).on(i.can_redo));
+    if i.drives_page {
+        v.push(Item::sep());
+        v.push(Item::cmd(g::MAP_DRIVE, "連線網路磁碟機…", "", Action::ConnectDrive(None)));
+        v.push(Item::cmd(g::UNMAP_DRIVE, "中斷網路磁碟機連線…", "", Action::DisconnectDrive(None)));
+    }
     if let Some(d) = &i.dir {
         v.push(Item::sep());
         v.push(Item::sub(
@@ -395,6 +412,7 @@ fn gather(st: &AppState, target: &MenuTarget) -> Info {
     };
     let mut info = Info {
         dir: if searching { None } else { tab.location.path().map(Path::to_path_buf) },
+        drives_page: !searching && matches!(tab.location, Location::ThisPc | Location::Network),
         is_list: searching || !matches!(tab.location, Location::Home | Location::ThisPc),
         can_paste: st.can_paste,
         can_undo: st.ops.can_undo(),
@@ -434,6 +452,10 @@ fn gather(st: &AppState, target: &MenuTarget) -> Info {
     info.tag = paths.first().and_then(|p| st.tags.get(p)).filter(|&c| paths.iter().all(|p| st.tags.get(p) == Some(c)));
     info.has_tag = !st.tags.is_empty() && paths.iter().any(|p| st.tags.get(p).is_some());
     if let [p] = paths.as_slice() {
+        if p.parent().is_none() {
+            info.net_drive = crate::backend::places::network_drive(p);
+        }
+        info.share = crate::backend::netdrive::is_share(p).then(|| p.clone());
         info.pinned = st.places.is_pinned(p);
         info.favorite = st.places.is_favorite(p);
         info.recent =
@@ -797,6 +819,11 @@ mod tests {
         let d = build(&Info { has_drive: true, ..items(&[r"C:\"], 1) });
         assert!(!d.icons[0].enabled && !d.icons[2].enabled && !d.icons[4].enabled);
         assert!(!labels(&d).contains(&"壓縮成 ZIP 檔案"));
+        assert!(!labels(&d).contains(&"中斷連線") && !labels(&d).contains(&"連線網路磁碟機…"));
+        let n = build(&Info { has_drive: true, net_drive: Some('Z'), ..items(&[r"Z:\"], 1) });
+        assert!(labels(&n).contains(&"中斷連線"));
+        let page = build(&Info { drives_page: true, ..Info::default() });
+        assert!(labels(&page).contains(&"連線網路磁碟機…"));
     }
 
     #[test]

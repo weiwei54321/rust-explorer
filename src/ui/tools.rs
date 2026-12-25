@@ -494,6 +494,8 @@ fn commands(st: &AppState) -> Vec<Command> {
     cmd(!t.forward.is_empty(), g::FORWARD, "下一頁", "Alt+→", Action::Forward);
     cmd(t.location.parent().is_some(), g::UP, "上一層", "Alt+↑", Action::Up);
     cmd(true, g::REFRESH, "重新整理", "F5", Action::Refresh);
+    cmd(true, g::MAP_DRIVE, "連線網路磁碟機…", "", Action::ConnectDrive(None));
+    cmd(true, g::UNMAP_DRIVE, "中斷網路磁碟機連線…", "", Action::DisconnectDrive(None));
     cmd(true, g::DETAILS_PANE, "切換詳細資料窗格", "Alt+P", Action::ToggleDetailsPane);
     cmd(true, g::EYE, "切換顯示隱藏的項目", "", Action::ToggleHidden);
     cmd(true, g::FILE, "切換顯示副檔名", "", Action::ToggleExtensions);
