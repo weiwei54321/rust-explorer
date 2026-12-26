@@ -53,6 +53,7 @@ pub fn install(h: isize, ctx: &Context) {
     if h != 0 {
         unsafe { _ = SetWindowSubclass(hwnd(h), Some(frame_proc), 1, 0) };
         set_icon(hwnd(h));
+        super::power::register(h);
     }
 }
 
@@ -226,6 +227,19 @@ unsafe extern "system" fn frame_proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM, 
                 const REMOVED: usize = 0x8004;
                 if matches!(wp.0, ARRIVAL | REMOVED) {
                     DRIVES_CHANGED.store(true, Ordering::Relaxed);
+                    repaint();
+                }
+            }
+            // 接上或拔掉電源、省電模式切換；暫停的動畫要靠這個才會在閒置時恢復
+            WM_POWERBROADCAST => {
+                let setting = match wp.0 as u32 {
+                    PBT_APMPOWERSTATUSCHANGE => Some(std::ptr::null()),
+                    PBT_POWERSETTINGCHANGE => Some(lp.0 as *const _),
+                    _ => None,
+                };
+                if let Some(s) = setting
+                    && super::power::notified(s)
+                {
                     repaint();
                 }
             }

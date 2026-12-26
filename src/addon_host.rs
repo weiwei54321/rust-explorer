@@ -768,9 +768,13 @@ fn watch(ctx: &Context, st: &mut AppState, folder: Option<PathBuf>) -> Option<Du
         }
     }
 
+    // 省電時定時執行先停下，也不排喚醒；時間已經到了的，等不省電時馬上補跑一次
+    let rest = st.saves(|s| s.timers);
     for (id, on) in &auto {
         for o in on {
-            if let On::Timer(m) = o {
+            if let On::Timer(m) = o
+                && !rest
+            {
                 let every = Duration::from_secs(u64::from(*m) * 60);
                 let t = st.host.tracks.entry(id.clone()).or_default();
                 let at = *t.timer.get_or_insert(now + every);

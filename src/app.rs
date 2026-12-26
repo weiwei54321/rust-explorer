@@ -20,7 +20,7 @@ use crate::addons::{self, Addons};
 use crate::backend::dialog::{self, Pick};
 use crate::backend::takeover::{self, Takeover};
 use crate::backend::update::{self, Updater};
-use crate::backend::{drop, netdrive, window, zipfs};
+use crate::backend::{drop, netdrive, power, window, zipfs};
 use crate::i18n;
 use crate::look::{Back, Look};
 use crate::model::*;
@@ -34,6 +34,11 @@ use crate::{theme, ui};
 fn not_saved() -> &'static str {
     tr!("存不進設定資料夾，剛才的更動在關閉程式後會消失。")
 }
+
+/// 電源的通知可能漏掉（例如剛從睡眠醒來），所以每隔一陣子也自己讀一次
+const POWER_RECHECK: Duration = Duration::from_secs(5);
+/// 省電時兩個 frame 至少隔這麼久，也就是每秒最多 30 次
+const SAVER_FRAME: Duration = Duration::from_micros(33_333);
 
 /// 設定存不進去時，隔多久再試
 /// 設定存不進去時，隔多久再試；最後一個會一直用下去
@@ -128,6 +133,13 @@ pub struct App {
     drag_out: Option<Vec<PathBuf>>,
     /// 上一個 frame 有開著設定之類的視窗
     tool_shown: bool,
+    /// 上次讀電源狀態的時間
+    power_at: Option<Instant>,
+    /// 畫面上已經套用的省電項目：介面動畫、資料夾大小
+    calm: bool,
+    hold_sizes: bool,
+    /// 上一個 frame 開始的時間；省電時用來限制更新率
+    last_frame: Option<Instant>,
     #[cfg(debug_assertions)]
     dev: Option<crate::dev::DevScript>,
 }
@@ -212,6 +224,8 @@ impl App {
                 update: Updater::new(ctx, dev.is_some()),
                 #[cfg(not(debug_assertions))]
                 update: Updater::new(ctx, false),
+                power: power::Status::default(),
+                saving: false,
             },
             watcher: Watcher::new(ctx),
             next_tab_id: 1,
@@ -235,6 +249,10 @@ impl App {
             native_menu: None,
             drag_out: None,
             tool_shown: false,
+            power_at: None,
+            calm: false,
+            hold_sizes: false,
+            last_frame: None,
             #[cfg(debug_assertions)]
             dev,
         };
@@ -311,6 +329,39 @@ impl App {
                 false
             }
         }
+    }
+
+    /// 讀電源狀態，照設定決定要不要省電，並套用不必每個 frame 都做的部分。
+    fn power(&mut self, ctx: &Context) {
+        if power::take_changed() || self.power_at.is_none_or(|t| t.elapsed() > POWER_RECHECK) {
+            self.st.power = power::read();
+            self.power_at = Some(Instant::now());
+        }
+        self.st.saving = self.st.settings.saver.active(self.st.power);
+        let calm = self.st.saves(|s| s.calm);
+        if calm != self.calm {
+            self.calm = calm;
+            theme::set_calm(ctx, calm);
+        }
+        let hold = self.st.saves(|s| s.sizes);
+        if hold != self.hold_sizes {
+            self.hold_sizes = hold;
+            self.st.sizes.hold(hold);
+        }
+    }
+
+    /// 省電時每秒最多畫 30 次：捲動、拖曳和動畫這類連續重畫時才會等，
+    /// 隔了一陣子的第一個 frame（按一下、打一個字）不受影響。
+    fn pace(&mut self) {
+        if self.st.saves(|s| s.cap)
+            && let Some(t) = self.last_frame
+        {
+            let gap = t.elapsed();
+            if gap < SAVER_FRAME {
+                std::thread::sleep(SAVER_FRAME - gap);
+            }
+        }
+        self.last_frame = Some(Instant::now());
     }
 
     /// 設定視窗只改 `st.settings`，實際生效都在這裡。
@@ -1293,6 +1344,7 @@ impl App {
                 takeover::Ask::Run(job) => self.st.takeover.run(job),
             },
             Action::OpenAdvanced => self.show_tool(ui::tools::OpenTool::advanced()),
+            Action::OpenPower => self.show_tool(ui::tools::OpenTool::power()),
             Action::OpenSettings => self.show_tool(ui::tools::OpenTool::settings()),
             Action::Pick(what) => {
                 let (tx, ctx) = (self.jobs.0.clone(), ctx.clone());
@@ -1995,6 +2047,8 @@ impl eframe::App for App {
         }
         self.was_external = self.external.is_some();
         drop::reset_offer();
+        self.power(&ctx);
+        self.pace();
         let mut out: Vec<Action> = Vec::new();
         #[cfg(debug_assertions)]
         if let Some(d) = &mut self.dev {
@@ -2022,8 +2076,9 @@ impl eframe::App for App {
             self.look = look.clone();
             ctx.request_repaint();
         }
+        let hold = self.st.saves(|s| s.still);
         if look.whole {
-            self.st.backdrop.paint(root, root.max_rect(), &look);
+            self.st.backdrop.paint(root, root.max_rect(), &look, hold);
         }
         self.st.icons.begin_frame(&ctx);
         self.shortcuts(&ctx, &mut out);
@@ -2037,7 +2092,7 @@ impl eframe::App for App {
         ui::addons::side(root, &mut self.st, &mut out);
         let files = CentralPanel::default().frame(Frame::NONE).show(root, |ui| {
             if !look.whole {
-                self.st.backdrop.paint(ui, ui.max_rect(), &look);
+                self.st.backdrop.paint(ui, ui.max_rect(), &look, hold);
             }
             ui.painter().rect_filled(ui.max_rect(), 0.0, theme::c().content);
             let searching = self.st.tab().search_active.is_some();

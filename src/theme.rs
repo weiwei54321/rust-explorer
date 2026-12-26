@@ -489,6 +489,21 @@ pub mod g {
     pub const FULL: &str = "\u{E740}";
     pub const UNFULL: &str = "\u{E73F}";
     pub const RADIO_DOT: &str = "\u{E915}";
+    pub const LEAF: &str = "\u{E8BE}";
+}
+
+/// 省電中，不做介面動畫
+static CALM: AtomicBool = AtomicBool::new(false);
+
+fn calm_style(s: &mut egui::Style, calm: bool) {
+    s.animation_time = if calm { 0.0 } else { 0.1 };
+    s.scroll_animation = if calm { egui::style::ScrollAnimation::none() } else { Default::default() };
+}
+
+/// 開關淡入淡出和平滑捲動；之後換配色時也會保持。
+pub fn set_calm(ctx: &egui::Context, calm: bool) {
+    CALM.store(calm, Ordering::Relaxed);
+    ctx.all_styles_mut(|s| calm_style(s, calm));
 }
 
 /// 套用配色並重設 egui 樣式。
@@ -510,7 +525,7 @@ pub fn apply(ctx: &egui::Context, look: &Look, system_light: bool) {
         .into();
         s.interaction.selectable_labels = false;
         s.interaction.tooltip_delay = 0.5;
-        s.animation_time = 0.1;
+        calm_style(s, CALM.load(Ordering::Relaxed));
         s.spacing.item_spacing = Vec2::new(4.0, 2.0);
         s.spacing.button_padding = Vec2::new(8.0, 5.0);
         s.spacing.scroll = egui::style::ScrollStyle::floating();
@@ -647,13 +662,14 @@ pub fn install_fonts(ctx: &egui::Context, custom: Option<Font>) {
         })
         .into_iter()
         .collect();
+    // 換語言或字型時會再呼叫一次，系統字型共用同一份，不必重讀
     let mut load = |name: &str, file: &str| -> bool {
-        match std::fs::read(format!(r"C:\Windows\Fonts\{file}")) {
-            Ok(bytes) => {
-                fonts.font_data.insert(name.into(), Arc::new(FontData::from_owned(bytes)));
+        match crate::backend::fonts::system(file) {
+            Some(b) => {
+                fonts.font_data.insert(name.into(), Arc::new(FontData::from_blob(b, 0)));
                 true
             }
-            Err(_) => false,
+            None => false,
         }
     };
     let candidates = [

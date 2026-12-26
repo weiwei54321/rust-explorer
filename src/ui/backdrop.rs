@@ -176,11 +176,11 @@ impl Backdrop {
         }
     }
 
-    /// 每個 frame 都要呼叫，不再需要的圖片與影片才會釋放。
-    pub fn paint(&mut self, ui: &Ui, rect: Rect, look: &Look) {
+    /// 每個 frame 都要呼叫，不再需要的圖片與影片才會釋放。`hold` 是省電中，停在目前這一格。
+    pub fn paint(&mut self, ui: &Ui, rect: Rect, look: &Look, hold: bool) {
         let ctx = ui.ctx();
         let seen = ctx.input(|i| !i.viewport().minimized.unwrap_or(false) && (i.focused || !look.rest));
-        let playing = look.animate && seen;
+        let playing = look.animate && seen && !hold;
         match look.back {
             Back::None => return *self = Backdrop::default(),
             Back::Gradient => {
@@ -288,12 +288,12 @@ mod tests {
         assert_eq!(frame_at::<()>(&[((), 0.0)], 3.0).0, 0);
     }
 
-    /// 失焦、最小化或關掉動畫時停在原地，而且不再要求重畫。
+    /// 失焦、最小化、關掉動畫或省電時停在原地，而且不再要求重畫。
     #[test]
     fn pauses_with_the_window() {
         use eframe::egui::{RawInput, ViewportId};
         let look = Look { back: Back::Image, image: "x".into(), ..Look::default() };
-        let run = |look: &Look, focused: bool, minimized: bool| {
+        let play = |look: &Look, focused: bool, minimized: bool, hold: bool| {
             let ctx = Context::default();
             let img = Arc::new(ColorImage::filled([2, 2], Color32::RED));
             let mut b = Backdrop { key: Some(("x".into(), 0)), frames: vec![(img.clone(), 0.1), (img, 0.1)], ..Backdrop::default() };
@@ -301,18 +301,20 @@ mod tests {
             for i in 0..20 {
                 let mut raw = RawInput { focused, time: Some(f64::from(i) * 0.02), ..RawInput::default() };
                 raw.viewports.entry(ViewportId::ROOT).or_default().minimized = Some(minimized);
-                let mut out = ctx.run_ui(raw, |ui| b.paint(ui, ui.max_rect(), look));
+                let mut out = ctx.run_ui(raw, |ui| b.paint(ui, ui.max_rect(), look, hold));
                 out.textures_delta.clear();
                 delay = out.viewport_output[&ViewportId::ROOT].repaint_delay;
             }
             (b.clock.at > 0.1, delay < Duration::from_secs(1))
         };
+        let run = |look: &Look, focused: bool, minimized: bool| play(look, focused, minimized, false);
         assert_eq!(run(&look, true, false), (true, true));
         assert_eq!(run(&look, false, false), (false, false));
         assert_eq!(run(&look, true, true), (false, false));
         assert_eq!(run(&Look { rest: false, ..look.clone() }, false, false), (true, true));
         assert_eq!(run(&Look { rest: false, ..look.clone() }, false, true), (false, false));
         assert_eq!(run(&Look { animate: false, ..look.clone() }, true, false), (false, false));
+        assert_eq!(play(&look, true, false, true), (false, false));
     }
 
     /// 原本的圖卡在讀取時，改選的圖要能馬上載入

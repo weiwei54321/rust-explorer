@@ -1249,6 +1249,15 @@ fn status(ui: &mut Ui, st: &mut AppState, out: &mut Vec<Action>) {
         right = shelf_button(ui, rect, right, base.with("shelf"), st, out);
     }
     right = super::update::badge(ui, rect, right, &st.update, out);
+    if st.saving {
+        let r = status_button(rect, right);
+        right -= 26.0;
+        let resp = hot(ui, r, base.with("saver"), true, false);
+        glyph_at(ui, r.center(), g::LEAF, 14.0, theme::c().accent);
+        if tip(resp, tr!("正在省電，按一下調整")).clicked() {
+            out.push(Action::OpenPower);
+        }
+    }
 
     // 最多佔一半，項目數量才看得到
     let left = right - (rect.width() * 0.4).min(right - rect.left() - 180.0);

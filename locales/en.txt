@@ -925,3 +925,26 @@ GitHub 沒有提供這個檔案的 SHA-256，無法核對內容。	GitHub didn't
 一次給的內容太多	Too much content at once
 畫面上的元件太多	Too many elements on the screen
 看不懂的元件：{}	Unknown element: {}
+關閉##省電	Off
+使用電池時	On battery
+一律開啟	Always
+省電	Power saving
+Windows 的省電模式開著	Windows energy saver is on
+正在使用電池	Running on battery
+接著電源	Plugged in
+{}，正在省電	{}, saving power now
+{}，沒有省電	{}, not saving power
+省電模式	Power saving mode
+「使用電池時」也包括 Windows 開啟省電模式的時候，接上電源並關掉 Windows 的省電模式就會恢復。	“On battery” also covers times when Windows energy saver is on. Everything goes back to normal once you plug in and Windows energy saver is off.
+省電時	While saving power
+背景停在目前這一格	Freeze the background on the current frame
+GIF 和影片背景先不播放	GIF and video backgrounds don't play
+關閉介面動畫	Turn off interface animations
+選單、提示不淡入淡出，捲動到某個項目時直接跳過去	Menus and tooltips don't fade, and scrolling to an item jumps straight there
+每秒最多畫 30 次	Draw at most 30 times a second
+捲動、拖曳和動畫時少畫一些，反應會稍微慢一點	Draws less while scrolling, dragging and animating. Responses get a little slower
+暫停插件的定時執行	Pause plugins that run on a timer
+每隔幾分鐘執行的插件先停下，不省電時補跑一次	Plugins that run every few minutes wait, then run once when power saving ends
+不重新計算資料夾大小	Don't recalculate folder sizes
+已經算好的照樣顯示，不會為了更新而讀取所有子資料夾	Sizes already calculated still show, but subfolders aren't read again to update them
+正在省電，按一下調整	Saving power. Click to adjust
