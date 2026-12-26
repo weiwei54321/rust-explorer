@@ -8,7 +8,7 @@ use std::time::Duration;
 
 use eframe::egui::{
     self, Align, Align2, Color32, ColorImage, ComboBox, Context, DragValue, Event, Frame, Id, Key, Layout, Margin, Order, Rect,
-    RichText, ScrollArea, Sense, Stroke, StrokeKind, TextWrapMode, TextureHandle, TextureOptions, Ui, pos2, vec2,
+    RichText, ScrollArea, Sense, Stroke, StrokeKind, TextWrapMode, TextureHandle, TextureOptions, Ui, Vec2, pos2, vec2,
 };
 
 use super::text_clipped;
@@ -1175,14 +1175,44 @@ impl Gate {
 
 // ───────────── 面板與小視窗 ─────────────
 
-/// 固定由主程式畫的標題：拼圖、插件名稱、執行中、關閉。
-fn head(ui: &mut Ui, name: &str, busy: bool, key: &str) -> bool {
+/// 面板標題列上按了什麼
+#[derive(PartialEq)]
+enum Head {
+    Close,
+    /// 在「固定在右邊」和「小視窗」之間切換
+    Move,
+    /// 正在把固定的面板往外拖；滑鼠離標題列左上角多遠
+    Pull(Vec2),
+}
+
+/// 固定由主程式畫的標題：拼圖、插件名稱、執行中、拉出來或放回去、關閉。
+/// `docked`：固定在右邊的面板是 `Some(true)`，拉出來的是 `Some(false)`，本來就是小視窗的是 `None`。
+fn head(ui: &mut Ui, name: &str, busy: bool, key: &str, docked: Option<bool>) -> Option<Head> {
     let c = theme::c();
     let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), 28.0), Sense::hover());
+    let mut did = None;
+    // 小視窗整個都能拖，由 `windows` 處理；固定的面板要自己接。按鈕在後面才放，才按得到。
+    if docked == Some(true) {
+        let title = ui.interact(r, Id::unique("addon_title").with(key), Sense::drag());
+        if title.dragged()
+            && title.total_drag_delta().is_some_and(|d| d.length() > 6.0)
+            && let Some(from) = ui.input(|i| i.pointer.press_origin())
+        {
+            did = Some(Head::Pull(from - r.min));
+        }
+    }
     let cy = r.center().y;
     ui.painter().text(pos2(r.left() + 8.0, cy), Align2::CENTER_CENTER, g::PUZZLE, theme::glyph(14.0), c.accent);
     let x = Rect::from_center_size(pos2(r.right() - 13.0, cy), vec2(26.0, 26.0));
     let mut right = x.left() - 4.0;
+    if let Some(docked) = docked {
+        let b = x.translate(vec2(-28.0, 0.0));
+        let (glyph, tip) = if docked { (g::NEW_WINDOW, tr!("變成可以拖動的小視窗")) } else { (g::PIN, tr!("固定在右邊")) };
+        if icon_button(ui, b, &format!("{key}/move"), glyph, 12.0, true).on_hover_text(tip).clicked() {
+            did = Some(Head::Move);
+        }
+        right = b.left() - 4.0;
+    }
     if busy {
         let at = Rect::from_center_size(pos2(right - 10.0, cy), vec2(14.0, 14.0));
         ui.put(at, egui::Spinner::new().size(14.0).color(c.accent));
@@ -1190,19 +1220,42 @@ fn head(ui: &mut Ui, name: &str, busy: bool, key: &str) -> bool {
     }
     let text = trf!("插件：{}", name);
     text_clipped(ui, Rect::from_min_max(pos2(r.left() + 22.0, r.top()), pos2(right, r.bottom())), Align2::LEFT_CENTER, &text, theme::bold(12.0), c.text);
-    icon_button(ui, x, key, g::CLOSE, 9.0, true).on_hover_text(tr!("關閉")).clicked()
+    if icon_button(ui, x, key, g::CLOSE, 9.0, true).on_hover_text(tr!("關閉")).clicked() {
+        did = Some(Head::Close);
+    }
+    did
 }
+
+/// 固定在右邊的面板；使用者拉出來的不算。
+fn docked(st: &AppState, i: usize) -> bool {
+    let p = &st.host.panels[i];
+    p.view.place == Place::Side && !st.host.floating.contains(&p.id)
+}
+
+/// 小視窗四周的留白
+const PAD: f32 = 12.0;
 
 /// 畫一個面板的內容，把按下的東西變成動作。
 fn panel(ui: &mut Ui, st: &mut AppState, i: usize, out: &mut Vec<Action>) {
     let (id, place) = (st.host.panels[i].id.clone(), st.host.panels[i].view.place);
-    let key = format!("panel/{id}/{place:?}");
-    if head(ui, &name_of(st, &id), st.host.busy(&id), &key) {
-        out.push(Action::AddonClosePanel(id.clone(), place));
+    let fixed = docked(st, i);
+    let key = format!("panel/{id}/{place:?}/{fixed}");
+    match head(ui, &name_of(st, &id), st.host.busy(&id), &key, (place == Place::Side).then_some(fixed)) {
+        Some(Head::Close) => out.push(Action::AddonClosePanel(id.clone(), place)),
+        Some(Head::Move) if fixed => _ = st.host.floating.insert(id.clone()),
+        Some(Head::Move) => _ = st.host.floating.remove(&id),
+        Some(Head::Pull(at)) => {
+            st.host.floating.insert(id.clone());
+            st.host.pulling = Some((id.clone(), at + Vec2::splat(PAD)));
+        }
+        None => {}
     }
     let mut event = None;
     let p = &mut st.host.panels[i];
-    ScrollArea::vertical().id_salt(&key).auto_shrink([false, place == Place::Window]).max_height(ui.available_height().max(120.0)).show(ui, |ui| {
+    // 小視窗不能為了內容撐出檔案區
+    let least = if fixed { 120.0 } else { 0.0 };
+    let scroll = ScrollArea::vertical().id_salt(&key).auto_shrink([false, !fixed]).min_scrolled_height(least);
+    scroll.max_height(ui.available_height().max(least)).show(ui, |ui| {
         ui.set_width(ui.available_width() - 10.0);
         ui.spacing_mut().item_spacing = vec2(8.0, 6.0);
         if !p.view.title.is_empty() {
@@ -1220,7 +1273,7 @@ fn panel(ui: &mut Ui, st: &mut AppState, i: usize, out: &mut Vec<Action>) {
 
 /// 內容區右邊的面板；好幾個插件都有時用分頁切換。
 pub fn side(ui: &mut Ui, st: &mut AppState, out: &mut Vec<Action>) {
-    let all: Vec<usize> = (0..st.host.panels.len()).filter(|i| st.host.panels[*i].view.place == Place::Side).collect();
+    let all: Vec<usize> = (0..st.host.panels.len()).filter(|i| docked(st, *i)).collect();
     let Some(first) = all.first() else { return };
     let tab = Id::unique("addon_side_tab");
     let now: Option<String> = ui.data(|d| d.get_temp(tab));
@@ -1246,32 +1299,49 @@ pub fn side(ui: &mut Ui, st: &mut AppState, out: &mut Vec<Action>) {
         });
 }
 
-/// 可以移動的小視窗；永遠在確認視窗下面。
-pub fn windows(ctx: &Context, st: &mut AppState, out: &mut Vec<Action>) {
+/// 可以拖動的小視窗，只能留在檔案區 `files` 裡；永遠在確認視窗下面。
+pub fn windows(ctx: &Context, files: Rect, st: &mut AppState, out: &mut Vec<Action>) {
     let free = st.tool.is_none();
+    if !ctx.input(|i| i.pointer.primary_down()) {
+        st.host.pulling = None;
+    }
     for i in 0..st.host.panels.len() {
-        if st.host.panels[i].view.place != Place::Window {
+        if docked(st, i) {
             continue;
         }
-        let area = ctx.content_rect().shrink(8.0);
-        egui::Window::new("")
-            .id(Id::unique("addon_window").with(&st.host.panels[i].id))
-            .title_bar(false)
-            .resizable(true)
-            .interactable(free)
-            .order(Order::Middle)
-            .constrain_to(area)
-            .default_pos(area.center_top() + vec2(-180.0 + 24.0 * i as f32, 90.0 + 24.0 * i as f32))
-            .default_size(vec2(360.0, 320.0))
-            .min_width(220.0)
-            .max_height(area.height() - 40.0)
-            .frame(super::tools::frame(ctx).inner_margin(Margin::same(12)))
-            .show(ctx, |ui| {
-                if !free {
-                    ui.disable();
-                }
-                panel(ui, st, i, out);
-            });
+        let p = &st.host.panels[i];
+        let id = Id::unique("addon_window").with((&p.id, format!("{:?}", p.view.place)));
+        let pull = st.host.pulling.as_ref().filter(|x| x.0 == p.id && p.view.place == Place::Side).map(|x| x.1);
+        window(ctx, id, files, i, pull).interactable(free).show(ctx, |ui| {
+            if !free {
+                ui.disable();
+            }
+            panel(ui, st, i, out);
+        });
+    }
+}
+
+/// 第 `nth` 個小視窗。`pull`：剛從右邊拉出來還沒放開，要跟著滑鼠走；值是滑鼠離左上角多遠。
+fn window(ctx: &Context, id: Id, files: Rect, nth: usize, pull: Option<Vec2>) -> egui::Window<'static> {
+    let area = files.shrink(4.0);
+    let step = 24.0 * nth as f32;
+    let w = egui::Window::new("")
+        .id(id)
+        .title_bar(false)
+        .resizable(true)
+        .order(Order::Middle)
+        .constrain_to(area)
+        .default_pos(area.center_top() + vec2(step - 180.0, step + 48.0))
+        .default_size(vec2(360.0, 320.0))
+        .min_size(vec2(220.0, 150.0).min(area.size()))
+        .max_size(area.size())
+        .frame(super::tools::frame(ctx).inner_margin(Margin::same(PAD as i8)));
+    match pull.zip(ctx.input(|i| i.pointer.latest_pos())) {
+        Some((at, mouse)) => {
+            let width = ctx.memory(|m| m.area_rect(id)).map_or(360.0, |r| r.width());
+            w.current_pos(mouse - vec2(at.x.min(width - 80.0), at.y))
+        }
+        None => w,
     }
 }
 
@@ -1415,6 +1485,69 @@ mod tests {
             let v = w(t, n as f32);
             assert_eq!(v.concat(), t);
             assert!(v.iter().all(|r| r.chars().count() == 1 || r.chars().map(|c| if c.is_ascii() { 1 } else { 2 }).sum::<i32>() <= n), "{n} {v:?}");
+        }
+    }
+
+    /// 小視窗拖得動，但不管怎麼拖、檔案區怎麼變，都不會超出檔案區
+    #[test]
+    fn windows_stay_in_the_file_area() {
+        let ctx = Context::default();
+        theme::install_fonts(&ctx, None);
+        theme::apply(&ctx, &Default::default(), false);
+        let id = Id::unique("test_window");
+        let mut time = 0.0;
+        let mut frame = |events: Vec<Event>, files: Rect, pull: Option<Vec2>| {
+            time += 0.1;
+            let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(1200.0, 800.0));
+            let input = egui::RawInput { screen_rect: Some(screen), time: Some(time), events, ..Default::default() };
+            let mut out = ctx.run_ui(input, |ui| {
+                window(ui.ctx(), id, files, 0, pull).show(ui.ctx(), |ui| {
+                    ui.allocate_exact_size(vec2(ui.available_width(), 28.0), Sense::hover());
+                    ScrollArea::vertical().auto_shrink([false, true]).min_scrolled_height(0.0).show(ui, |ui| (0..40).for_each(|i| _ = ui.button(i.to_string())));
+                });
+            });
+            out.textures_delta.clear();
+            ctx.memory(|m| m.area_rect(id)).unwrap()
+        };
+        let button = |pos, pressed| Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: Default::default() };
+        let files = Rect::from_min_max(pos2(260.0, 130.0), pos2(1100.0, 770.0));
+        let inside = |r: Rect, files: Rect| assert!(files.contains_rect(r), "{r:?} {files:?}");
+        for _ in 0..3 {
+            inside(frame(vec![], files, None), files);
+        }
+        let mut drag = |by: Vec2| {
+            let old = frame(vec![], files, None);
+            let from = old.min + vec2(60.0, 24.0);
+            frame(vec![Event::PointerMoved(from)], files, None);
+            frame(vec![button(from, true)], files, None);
+            for t in [0.3, 0.7, 1.0] {
+                inside(frame(vec![Event::PointerMoved(from + by * t)], files, None), files);
+            }
+            frame(vec![button(from + by, false)], files, None);
+            let new = frame(vec![], files, None);
+            inside(new, files);
+            new.min - old.min
+        };
+        // 先到左上角，之後拖多少就動多少
+        drag(vec2(-3000.0, -3000.0));
+        assert!((drag(vec2(70.0, 40.0)) - vec2(70.0, 40.0)).length() < 1.0);
+        for by in [vec2(3000.0, 0.0), vec2(0.0, 3000.0), vec2(-3000.0, 0.0), vec2(3000.0, 3000.0)] {
+            drag(by);
+        }
+        // 檔案區變小時跟著退回來、縮小
+        for small in [vec2(500.0, 400.0), vec2(230.0, 180.0), vec2(150.0, 90.0)] {
+            let files = Rect::from_min_size(files.min, small);
+            (0..3).for_each(|_| _ = frame(vec![], files, None));
+            inside(frame(vec![], files, None), files);
+        }
+        // 從右邊拉出來：抓著的地方留在滑鼠下面，拉過頭也不會出去
+        let at = vec2(100.0, 26.0);
+        for _ in 0..3 {
+            frame(vec![Event::PointerMoved(pos2(600.0, 200.0))], files, Some(at));
+        }
+        assert!((frame(vec![], files, Some(at)).min - pos2(500.0, 174.0)).length() < 1.0);
+        for to in [pos2(5.0, 5.0), pos2(1190.0, 790.0)] {
+            inside(frame(vec![Event::PointerMoved(to)], files, Some(at)), files);
         }
     }
 

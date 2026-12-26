@@ -520,6 +520,8 @@ Ctrl+Shift+P，打幾個字就能執行指令	Type to run commands (Ctrl+Shift+P
 這個插件以後不用再問	Don't ask again for this plugin
 插件：{}	Plugin: {}
 關閉	Close
+變成可以拖動的小視窗	Turn into a movable window
+固定在右邊	Dock on the right
 想做 {} 件事，等你確認	Actions waiting for you to confirm: {}
 想連上網路，等你確認	Wants to connect to the internet; waiting for you to confirm
 不要執行	Don't run

@@ -143,6 +143,10 @@ pub struct Host {
     got: RefCell<Option<(String, PathBuf)>>,
     /// 使用者關掉的面板；自動執行不能再打開它
     closed: HashSet<(String, Place)>,
+    /// 右邊的面板被拉出來變成小視窗的插件
+    pub floating: HashSet<String>,
+    /// 正在從右邊拉出來的面板，和滑鼠離視窗左上角多遠
+    pub pulling: Option<(String, eframe::egui::Vec2)>,
 
     queue: Vec<Queued>,
     tracks: BTreeMap<String, Track>,
@@ -173,6 +177,8 @@ impl Default for Host {
             target: RefCell::default(),
             got: RefCell::default(),
             closed: HashSet::new(),
+            floating: HashSet::new(),
+            pulling: None,
             queue: vec![],
             tracks: BTreeMap::new(),
             started: false,
@@ -312,6 +318,7 @@ impl Host {
         self.pending.retain(|p| p.id != id);
         self.queue.retain(|q| q.id != id);
         self.closed.retain(|c| c.0 != id);
+        self.floating.remove(id);
         self.tracks.remove(id);
         self.reset_look(id);
         self.out.retain(|o| match o {
