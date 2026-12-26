@@ -273,7 +273,8 @@ unsafe fn exchange(u: &Url, body: Option<&[u8]>, headers: &[(String, String)], d
         set(&req, WINHTTP_OPTION_DISABLE_FEATURE, WINHTTP_DISABLE_COOKIES)?;
         set(&req, WINHTTP_OPTION_DISABLE_FEATURE, WINHTTP_DISABLE_AUTHENTICATION)?;
         let _ = set(&req, WINHTTP_OPTION_AUTOLOGON_POLICY, WINHTTP_AUTOLOGON_SECURITY_LEVEL_HIGH);
-        let _ = set(&req, WINHTTP_OPTION_DECOMPRESSION, WINHTTP_DECOMPRESSION_FLAG_GZIP | WINHTTP_DECOMPRESSION_FLAG_DEFLATE);
+        // 不要求 deflate：Windows 解不開合乎標準的（zlib 開頭）那種，會讀到一半回報「操作已中止」
+        let _ = set(&req, WINHTTP_OPTION_DECOMPRESSION, WINHTTP_DECOMPRESSION_FLAG_GZIP);
         #[cfg(test)]
         tests::loosen(&req);
 

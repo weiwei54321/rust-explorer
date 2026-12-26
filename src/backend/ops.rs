@@ -2040,6 +2040,72 @@ pub fn open_url(h: isize, url: &str) {
     });
 }
 
+/// 網址列輸入的程式名稱（`cmd`、`notepad 筆記.txt`），在 `dir` 裡執行。false = 沒有這個程式。
+///
+/// 只找 PATH 和 Windows 登記的程式，不找 `dir` 本身，免得「下載」裡剛好叫 cmd.exe 的檔案被執行。
+/// 會讀磁碟，不可在 UI 執行緒呼叫。
+pub fn run_command(h: isize, text: &str, dir: Option<&Path>) -> bool {
+    let text = super::places::expand_env(text.trim());
+    let (name, args) = split_command(&text);
+    let Some(program) = find_program(name) else { return false };
+    sta(|| {
+        let (file, args) = (shell_path(&program), HSTRING::from(args));
+        let dir = dir.map(shell_path).unwrap_or_default();
+        let mut info = SHELLEXECUTEINFOW {
+            cbSize: size_of::<SHELLEXECUTEINFOW>() as u32,
+            fMask: SEE_MASK_NOASYNC,
+            hwnd: hwnd(h),
+            lpFile: PCWSTR(file.as_ptr()),
+            lpParameters: PCWSTR(args.as_ptr()),
+            lpDirectory: PCWSTR(dir.as_ptr()),
+            nShow: SW_SHOWNORMAL.0,
+            ..Default::default()
+        };
+        // 權限不足、使用者取消等由 Shell 自己顯示
+        let _ = unsafe { ShellExecuteExW(&mut info) };
+    });
+    true
+}
+
+/// 第一個詞是程式名稱（可以加引號），其餘原樣當成參數
+fn split_command(text: &str) -> (&str, &str) {
+    let (name, args) = match text.strip_prefix('"') {
+        Some(rest) => rest.split_once('"').unwrap_or((rest, "")),
+        None => text.split_once(char::is_whitespace).unwrap_or((text, "")),
+    };
+    (name.trim(), args.trim())
+}
+
+fn find_program(name: &str) -> Option<PathBuf> {
+    // 只接受單純的名稱；路徑由網址列當成位置處理
+    if name.is_empty() || name.contains(['\\', '/', ':', '*', '?', '"', '<', '>', '|']) || name.trim_matches('.').is_empty() {
+        return None;
+    }
+    let mut names = vec![];
+    if Path::new(name).extension().is_some() {
+        names.push(name.to_owned());
+    }
+    let exts = std::env::var("PATHEXT").unwrap_or_else(|_| ".COM;.EXE;.BAT;.CMD".into());
+    names.extend(exts.split(';').filter(|e| e.starts_with('.')).map(|e| format!("{name}{}", e.to_lowercase())));
+    // Microsoft Store 的程式別名（wt.exe）是特殊連結，不能跟進去看
+    let is_file = |p: &Path| fs::symlink_metadata(p).is_ok_and(|m| !m.is_dir());
+    let path = std::env::var_os("PATH").unwrap_or_default();
+    std::env::split_paths(&path)
+        .filter(|d| d.is_absolute())
+        .find_map(|d| names.iter().map(|n| d.join(n)).find(|p| is_file(p)))
+        .map(|p| super::places::real_case(&p))
+        .or_else(|| {
+            use windows::Win32::System::Registry::{HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE};
+            let exe = if name.to_ascii_lowercase().ends_with(".exe") { name.to_owned() } else { format!("{name}.exe") };
+            let key = format!(r"Software\Microsoft\Windows\CurrentVersion\App Paths\{exe}");
+            [HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE].into_iter().find_map(|root| {
+                let v = super::places::registry_string_at(root, &key, "")?;
+                let p = PathBuf::from(super::places::expand_env(v.trim().trim_matches('"')));
+                (p.is_absolute() && is_file(&p)).then_some(p)
+            })
+        })
+}
+
 /// 啟動程式，不等它結束。參數逐一傳遞，不經過命令列直譯器。
 pub fn launch(program: &str, args: &[String], dir: Option<&Path>) -> Result<(), String> {
     let mut c = std::process::Command::new(program);
@@ -2693,6 +2759,22 @@ pub fn drag_out(h: isize, paths: &[PathBuf], allow_move: bool) -> Result<bool, S
 mod tests {
     use super::*;
     use std::time::Instant;
+
+    /// 只找程式在哪裡，不會執行
+    #[test]
+    fn typed_programs() {
+        assert_eq!(split_command("cmd"), ("cmd", ""));
+        assert_eq!(split_command(r#"cmd  /k "echo a""#), ("cmd", r#"/k "echo a""#));
+        assert_eq!(split_command(r#""my tool" x"#), ("my tool", "x"));
+        for name in ["CMD", "cmd", "cmd.exe"] {
+            let p = find_program(name).unwrap().to_string_lossy().to_lowercase();
+            assert!(p.ends_with(r"\system32\cmd.exe"), "{p}");
+        }
+        assert!(find_program("powershell").is_some());
+        for bad in ["", ".", "..", "no_such_program_x", r"C:\Windows\notepad.exe", r"..\cmd", "a:b", "*"] {
+            assert_eq!(find_program(bad), None, "{bad}");
+        }
+    }
 
     /// 每個測試一個獨立資料夾，放在 crate 的 target 底下
     struct Tmp(PathBuf);

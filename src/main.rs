@@ -60,7 +60,7 @@ fn main() -> eframe::Result {
         .with_icon(eframe::egui::IconData::default())
         // 拖放由 backend/drop.rs 自己接收，才知道放開的位置
         .with_drag_and_drop(false)
-        .with_min_inner_size(vec2(520.0, 360.0))
+        .with_min_inner_size(vec2(backend::window::MIN_SIZE.0 as f32, backend::window::MIN_SIZE.1 as f32))
         .with_inner_size(vec2(1280.0, 800.0));
     #[cfg(debug_assertions)]
     if let Some(d) = &dev {
@@ -73,6 +73,8 @@ fn main() -> eframe::Result {
     let start = match folder {
         Some(p) => app::Start::Folder(p),
         None if quiet => app::Start::Quiet,
+        // 測試用：在螢幕外重現登入時的自動啟動
+        None if dev.is_some() && args.iter().any(|a| a == "--quiet") => app::Start::Quiet,
         None if dev.is_some() => app::Start::Usual,
         None => args.into_iter().find(|a| !a.starts_with("--")).map_or(app::Start::Usual, app::Start::Text),
     };
