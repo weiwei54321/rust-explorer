@@ -1561,7 +1561,7 @@ mod tests {
             .flatten()
             .map(|f| (f.file_name().to_string_lossy().into_owned(), std::fs::read_to_string(f.path()).unwrap()))
             .collect();
-        assert!(all.len() >= 12);
+        assert!(all.len() >= 18);
         let guide = guide();
         let whole = blocks(&guide).into_iter().filter(|b| b.starts_with("// @"));
         let whole: Vec<_> = whole.enumerate().map(|(i, b)| (format!("guide{i}"), b.to_owned())).collect();
