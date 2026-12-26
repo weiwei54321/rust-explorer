@@ -173,7 +173,61 @@ pub(super) fn frame(ctx: &Context) -> Frame {
     Frame::popup(&ctx.global_style()).fill(theme::c().menu).corner_radius(CornerRadius::same(8)).inner_margin(Margin::same(18))
 }
 
-/// 置中的視窗。`size.y` 為 0 時高度隨內容。
+/// 拖著標題列移動視窗。關掉再開會回到正中央。
+#[derive(Clone, Copy)]
+pub(super) struct Moved {
+    id: Id,
+    /// 離正中央多遠
+    offset: Vec2,
+    /// 開始拖動時的 `offset`
+    from: Vec2,
+    /// 最後一次畫的時候是第幾輪；中間斷過就是重新打開的
+    pass: u64,
+}
+
+impl Moved {
+    pub fn new(ctx: &Context, id: Id) -> Self {
+        let pass = ctx.cumulative_pass_nr();
+        match ctx.data(|d| d.get_temp::<Self>(id)) {
+            Some(m) if m.pass + 1 >= pass => Moved { pass, ..m },
+            _ => Moved { id, offset: Vec2::ZERO, from: Vec2::ZERO, pass },
+        }
+    }
+
+    pub fn area(&self) -> egui::Area {
+        Modal::default_area(self.id).anchor(Align2::CENTER_CENTER, self.offset).constrain(false)
+    }
+
+    /// `title` 是標題列；四周的留白也可以拖。要在標題列上的按鈕之前呼叫，按鈕才按得到。
+    pub fn grab(&mut self, ui: &Ui, title: Rect) {
+        let r = title.expand(14.0).with_max_y(title.bottom());
+        let resp = ui.interact(r, self.id.with("title"), Sense::drag());
+        if resp.drag_started() {
+            self.from = self.offset;
+        }
+        if let Some(d) = resp.total_drag_delta().filter(|_| resp.dragged()) {
+            self.offset = self.from + d;
+        }
+    }
+
+    pub fn keep(mut self, ctx: &Context, size: Vec2) {
+        let offset = reachable(self.offset, size, ctx.content_rect().size());
+        if offset != self.offset {
+            self.offset = offset;
+            ctx.request_repaint();
+        }
+        ctx.data_mut(|d| d.insert_temp(self.id, self));
+    }
+}
+
+/// 可以拖出去一部分，但標題列一定要留在看得到、抓得到的地方。
+fn reachable(offset: Vec2, size: Vec2, screen: Vec2) -> Vec2 {
+    let x = ((screen.x + size.x) / 2.0 - 120.0).max(0.0);
+    let top = (size.y - screen.y) / 2.0;
+    vec2(offset.x.max(-x).min(x), offset.y.min(top + screen.y - 48.0).max(top))
+}
+
+/// 置中的視窗，可以拖著標題列移動。`size.y` 為 0 時高度隨內容。
 pub(super) fn card(
     ctx: &Context,
     glyph: &str,
@@ -185,13 +239,16 @@ pub(super) fn card(
     let room = ctx.content_rect().size() - Vec2::splat(76.0);
     let (w, h) = (size.x.min(room.x), size.y.min(room.y));
     let mut close = false;
-    let r = Modal::new(Id::unique("tool_window")).frame(frame(ctx)).show(ctx, |ui| {
+    let id = Id::unique("tool_window");
+    let mut moved = Moved::new(ctx, id);
+    let r = Modal::new(id).area(moved.area()).frame(frame(ctx)).show(ctx, |ui| {
         ui.set_width(w);
         if h > 0.0 {
             ui.set_height(h);
         }
         ui.spacing_mut().item_spacing = vec2(8.0, 6.0);
         let (r, _) = ui.allocate_exact_size(vec2(w, 30.0), Sense::hover());
+        moved.grab(ui, r);
         let c = theme::c();
         ui.painter().text(pos2(r.left() + 9.0, r.center().y), Align2::CENTER_CENTER, glyph, theme::glyph(16.0), c.accent);
         ui.painter().text(pos2(r.left() + 28.0, r.center().y), Align2::LEFT_CENTER, title, theme::bold(14.0), c.text);
@@ -200,6 +257,7 @@ pub(super) fn card(
         ui.add_space(6.0);
         content(ui, out);
     });
+    moved.keep(ctx, r.response.rect.size());
     if r.should_close() || close {
         out.push(Action::CloseTool);
     }
@@ -1771,6 +1829,47 @@ mod tests {
         out.clear();
         s.click("上一頁", |c| p.show(c, &mut out));
         assert!(matches!(out[..], [Action::CloseTool, Action::Back]), "{out:?}");
+    }
+
+    #[test]
+    fn windows_can_be_dragged() {
+        let mut s = Stage::new();
+        let mut out = vec![];
+        let size = vec2(720.0, 600.0);
+        let mut show = |c: &Context| card(c, Tool::DiskMap, size, &mut out, |ui, _| _ = ui.label("內容"));
+        let at = |t: Vec<(String, Rect)>, what: &str| t.into_iter().find(|t| t.0 == what).unwrap().1.center();
+        let button = |pos, pressed| Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: Modifiers::NONE };
+        let mut drag = |s: &mut Stage, from: egui::Pos2, by: Vec2| {
+            s.frame(vec![Event::PointerMoved(from)], &mut show);
+            s.frame(vec![button(from, true)], &mut show);
+            s.frame(vec![Event::PointerMoved(from + by / 2.0)], &mut show);
+            s.frame(vec![Event::PointerMoved(from + by)], &mut show);
+            s.frame(vec![button(from + by, false)], &mut show);
+            s.frame(vec![], &mut show);
+            at(s.frame(vec![], &mut show), "空間分析")
+        };
+        let home = drag(&mut s, pos2(5.0, 5.0), Vec2::ZERO);
+        // 在標題列上拖才會動
+        assert_eq!(drag(&mut s, home + vec2(0.0, 300.0), vec2(80.0, 50.0)), home);
+        let by = vec2(-150.0, 60.0);
+        let moved = drag(&mut s, home, by);
+        assert!((moved - home - by).length() < 1.0, "{home} {moved}");
+        // 拖到底也抓得回來
+        let far = drag(&mut s, moved, vec2(-3000.0, -3000.0));
+        let title = Rect::from_min_size(egui::Pos2::ZERO, vec2(1200.0, 800.0));
+        assert!(far.y > title.top() && far.x + size.x > 100.0, "{far}");
+        let low = drag(&mut s, far + vec2(size.x - 90.0, 0.0), vec2(3000.0, 3000.0));
+        assert!(title.contains(low), "{low}");
+        assert!((drag(&mut s, low, home - low) - home).length() < 1.0);
+        // 移動之後關閉鈕還按得到；再打開會回到中央
+        drag(&mut s, home, by);
+        assert!(out.is_empty(), "{out:?}");
+        s.click(g::CLOSE, |c| card(c, Tool::DiskMap, size, &mut out, |ui, _| _ = ui.label("內容")));
+        assert!(matches!(out[..], [Action::CloseTool]), "{out:?}");
+        s.frame(vec![], |_| {});
+        let mut again = |c: &Context| card(c, Tool::DiskMap, size, &mut out, |ui, _| _ = ui.label("內容"));
+        s.frame(vec![], &mut again);
+        assert_eq!(at(s.frame(vec![], &mut again), "空間分析"), home);
     }
 
     #[test]

@@ -91,7 +91,7 @@ VIProductVersion "${VERSION}.0"
   VIAddVersionKey /LANG=${LANG} "FileDescription" "${APP} Setup"
   VIAddVersionKey /LANG=${LANG} "FileVersion" "${VERSION}"
   VIAddVersionKey /LANG=${LANG} "ProductVersion" "${VERSION}"
-  VIAddVersionKey /LANG=${LANG} "LegalCopyright" "MIT License"
+  VIAddVersionKey /LANG=${LANG} "LegalCopyright" "GNU AGPL v3"
 !macroend
 !insertmacro VersionInfo ${LANG_ENGLISH}
 !insertmacro VersionInfo ${LANG_TRADCHINESE}
@@ -181,6 +181,7 @@ Section "$(SecProgram)" SecProgram
   File "/oname=LICENSE.txt" "LICENSE"
   SetOutPath "$INSTDIR\docs"
   File "docs\PLUGINS.md"
+  File "docs\PLUGINS-REFERENCE.md"
   SetOutPath "$INSTDIR\examples\plugins"
   File "examples\plugins\add-date.rhai"
   File "examples\plugins\add-prefix.rhai"
@@ -332,6 +333,7 @@ Function CheckConflict
   !insertmacro Conflict "README.md"
   !insertmacro Conflict "LICENSE.txt"
   !insertmacro Conflict "docs\PLUGINS.md"
+  !insertmacro Conflict "docs\PLUGINS-REFERENCE.md"
   !insertmacro Conflict "examples\plugins\add-date.rhai"
   !insertmacro Conflict "examples\plugins\add-prefix.rhai"
   !insertmacro Conflict "examples\plugins\copy-names.rhai"
@@ -379,6 +381,7 @@ Section "un.$(SecProgram)" UnProgram
   Delete "$INSTDIR\README.md"
   Delete "$INSTDIR\LICENSE.txt"
   Delete "$INSTDIR\docs\PLUGINS.md"
+  Delete "$INSTDIR\docs\PLUGINS-REFERENCE.md"
   Delete "$INSTDIR\examples\plugins\add-date.rhai"
   Delete "$INSTDIR\examples\plugins\add-prefix.rhai"
   Delete "$INSTDIR\examples\plugins\copy-names.rhai"
