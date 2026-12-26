@@ -1,9 +1,11 @@
-# 每次推送和合併請求都跑測試、編譯，並做出安裝檔。只放在該次執行的頁面供下載，不會發佈。
+# 每次推送和合併請求都跑測試、編譯，並做出安裝檔。平常只放在該次執行的頁面供下載；
+# 推送 releases-版本 標籤時，全部成功後會發佈到 Releases，已經安裝的人就會收到更新。
 name: 測試與編譯
 
 on:
   push:
     branches: ["**"]
+    tags: ["releases-*"]
   pull_request:
   workflow_dispatch:
 
@@ -15,9 +17,9 @@ concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: true
 
+# 測試和編譯各用一台主機同時跑，比較快
 jobs:
-  build:
-    # 2022 內建 NSIS，windows-latest 沒有
+  test:
     runs-on: windows-2022
     timeout-minutes: 45
     steps:
@@ -34,6 +36,32 @@ jobs:
 
       - name: 測試
         run: cargo test --locked
+
+  build:
+    # 2022 內建 NSIS，windows-latest 沒有
+    runs-on: windows-2022
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      # 先檢查，版本寫錯就不用等到最後才知道
+      - name: 核對要發佈的版本
+        if: startsWith(github.ref, 'refs/tags/')
+        shell: bash
+        run: |
+          version=$(sed -n 's/^version = "\(.*\)"\r*$/\1/p' Cargo.toml | head -1)
+          if [ "$GITHUB_REF_NAME" != "releases-$version" ]; then
+            echo "::error::標籤是 $GITHUB_REF_NAME，但 Cargo.toml 的版本是 $version"
+            exit 1
+          fi
+          if ! tr -d '\r' < CHANGELOG.md | grep -qxF "## $version"; then
+            echo "::error::CHANGELOG.md 沒有「## $version」這一段"
+            exit 1
+          fi
+
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
 
       - name: 編譯
         run: cargo build --release --locked
@@ -52,3 +80,38 @@ jobs:
             target/RustExplorer-*-setup.exe
           if-no-files-found: error
           retention-days: 7
+
+  # 只有這裡能寫入專案，而且不執行專案裡的程式
+  release:
+    if: startsWith(github.ref, 'refs/tags/releases-')
+    needs: [test, build]
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: RustExplorer
+          path: files
+
+      # 附件都上傳完才會公開，自動更新不會看到缺檔案的版本
+      - name: 發佈
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          version=${GITHUB_REF_NAME#releases-}
+          if gh release view "$GITHUB_REF_NAME" > /dev/null 2>&1; then
+            echo "::notice::$GITHUB_REF_NAME 已經發佈過，沒有更動"
+            exit 0
+          fi
+          tr -d '\r' < CHANGELOG.md | awk -v head="## $version" '/^## /{on = ($0 == head)} on' > notes.md
+          test -s notes.md
+          gh release create "$GITHUB_REF_NAME" --verify-tag --title "$version" --notes-file notes.md \
+            files/release/explorer.exe "files/RustExplorer-$version-setup.exe"

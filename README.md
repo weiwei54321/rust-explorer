@@ -252,10 +252,33 @@ reg delete "HKCU\Software\Microsoft\Windows\CurrentVersion\Run" /v RustExplorer 
   - `update.rs`：檢查、下載、核對與更換新版
   - `takeover.rs`、`startup.rs`：取代與還原 Windows 檔案總管、解讀 Windows 傳來的路徑、登入時自動啟動
 - `src/ui/`：介面，只讀狀態並送出 `Action`；`preview.rs` 是快速預覽，`tools.rs` 是其他內建插件的視窗，`addons.rs` 是自訂插件的檢查與確認視窗、面板和輸入框，`settings.rs` 是設定，`update.rs` 是更新，`takeover.rs` 是取代檔案總管與自動啟動，`backdrop.rs` 是背景
+- `push.cmd`、`tools/push.ps1`：推送和發佈新版的工具
 - `installer/`：安裝檔的腳本（NSIS）與五種語言的文字
 - `src/dev.rs`：debug 版的自動化截圖工具（`--script`，用法見檔案開頭）
 
 ## 發佈新版
+
+按兩下 `push.cmd`，選「發佈新版」，輸入版本和這一版改了什麼，確認後會改好版本、寫進 `CHANGELOG.md`、提交、推送並加上標籤。平常推送改動也可以用它。在終端機裡可以直接寫：
+
+```powershell
+.\push.cmd "改了什麼"
+.\push.cmd release 1.3.0
+```
+
+不用這個工具時，步驟是：
+
+1. 改 `Cargo.toml` 的 `version`，執行一次 `cargo build` 讓 `Cargo.lock` 跟著更新
+2. 在 `CHANGELOG.md` 最上面加一段 `## 版本`，寫這一版改了什麼，會顯示在發佈頁
+3. 提交並推送，再推送同一個版本的標籤：
+
+```powershell
+git tag releases-1.3.0
+git push origin releases-1.3.0
+```
+
+GitHub 會測試、編譯、製作安裝檔，全部成功後自動發佈並附上兩個檔案。標籤和 `Cargo.toml` 的版本不同、`CHANGELOG.md` 沒寫，或任何一步失敗，都不會發佈。
+
+也可以自己在 GitHub 新增發佈。這樣也會觸發上面的流程，但看到已經發佈過就不會更動。
 
 自動更新只認得符合下面條件的發佈：
 
@@ -290,7 +313,7 @@ cargo test
 
 標為 `ignored` 的測試會真的操作檔案或顯示系統視窗，並可能改變「最近使用」與快速存取的常用資料夾，需要時才手動執行。
 
-每次推送到 GitHub 也會自動測試、編譯並製作安裝檔（`.github/workflows/build.yml`）。結果在專案的 Actions 分頁，全部成功時可以從該次執行的頁面下載 `explorer.exe` 和安裝檔，保留 7 天。不會自動發佈。
+每次推送到 GitHub 也會自動測試、編譯並製作安裝檔（`.github/workflows/build.yml`）。結果在專案的 Actions 分頁，編譯成功時可以從該次執行的頁面下載 `explorer.exe` 和安裝檔，保留 7 天。只有推送版本標籤時才會發佈，見[發佈新版](#發佈新版)。
 
 ## 授權
 

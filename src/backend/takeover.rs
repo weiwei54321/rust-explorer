@@ -880,7 +880,9 @@ mod tests {
         assert!(usable(Path::new(r"C:\100%1\explorer.exe")).is_err());
         assert!(usable(Path::new(r"C:\沒有\explorer.exe")).is_err());
         assert!(usable(&std::env::current_exe().unwrap()).is_ok());
-        assert!(risk(&std::env::temp_dir().join(r"Temp1_a.zip\explorer.exe")).is_some());
+        // 暫存資料夾可能是短檔名（GitHub 的主機就是），而不存在的檔案查不出長檔名，所以先換好
+        let temp = PathBuf::from(sure_form(&std::env::temp_dir()).unwrap());
+        assert!(risk(&temp.join(r"Temp1_a.zip\explorer.exe")).is_some());
         assert!(risk(&known_folder(Known::Downloads).unwrap().join("explorer.exe")).is_some());
         assert!(risk(Path::new(r"\\nas\a\explorer.exe")).is_some());
         assert_eq!(risk(Path::new(r"C:\Windows\explorer.exe")), None);

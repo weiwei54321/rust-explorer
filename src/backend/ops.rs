@@ -3457,17 +3457,19 @@ mod tests {
         assert_eq!(fs::read_dir(&t.0).unwrap().count(), 1);
 
         // 純 .gz、.tar.gz、.7z、壞檔
-        t.file("f/甲.txt", "甲");
+        // 命令列傳不了字碼頁以外的檔名，不是中文的 Windows 改用英文檔名
+        let name = if archive::to_acp("甲.txt").is_some() { "甲.txt" } else { "a.txt" };
+        t.file(&format!("f/{name}"), "甲");
         let tar = |args: &[&str]| {
             let ok = std::process::Command::new(r"C:\Windows\System32\tar.exe").args(args).current_dir(t.0.join("f")).status();
             assert!(ok.unwrap().success());
         };
-        tar(&["-czf", "../t.tar.gz", "甲.txt"]);
-        tar(&["-caf", "../s.7z", "甲.txt"]);
+        tar(&["-czf", "../t.tar.gz", name]);
+        tar(&["-caf", "../s.7z", name]);
         for (f, d) in [("t.tar.gz", "t"), ("s.7z", "s")] {
             o.extract(t.0.join(f));
             assert_eq!(done(&mut o), vec![t.0.join(d)]);
-            assert_eq!(read(&t.0.join(d).join("甲.txt")), "甲", "{f}");
+            assert_eq!(read(&t.0.join(d).join(name)), "甲", "{f}");
         }
         // gzip 的「未壓縮」區塊
         let mut gz = vec![0x1f, 0x8b, 8, 0, 0, 0, 0, 0, 0, 0, 1, 2, 0, 0xfd, 0xff];
@@ -3488,7 +3490,7 @@ mod tests {
         fs::write(t.0.join("s.7z:Zone.Identifier"), "[ZoneTransfer]\r\nZoneId=3\r\n").unwrap();
         o.extract(t.0.join("s.7z"));
         let x = done(&mut o);
-        let mut zone = x[0].join("甲.txt").into_os_string();
+        let mut zone = x[0].join(name).into_os_string();
         zone.push(":Zone.Identifier");
         assert!(read(Path::new(&zone)).contains("ZoneId=3"));
     }
