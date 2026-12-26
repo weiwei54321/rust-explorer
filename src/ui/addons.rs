@@ -1476,8 +1476,9 @@ mod tests {
         Path::new(env!("CARGO_MANIFEST_DIR"))
     }
 
+    /// 入門和查詢表接在一起
     fn guide() -> String {
-        std::fs::read_to_string(root().join("docs").join("PLUGINS.md")).unwrap().replace("\r\n", "\n")
+        ["PLUGINS.md", "PLUGINS-REFERENCE.md"].map(|f| std::fs::read_to_string(root().join("docs").join(f)).unwrap().replace("\r\n", "\n")).join("\n")
     }
 
     /// 文件裡的 `rhai` 區塊；有檔頭的是可以直接新增的插件，其他是語法片段。
@@ -1645,7 +1646,7 @@ mod tests {
         found.sort();
         real.sort();
         real.dedup();
-        assert_eq!(found, real, "docs/PLUGINS.md 的函式表要跟著 script::FUNCTIONS 更新");
+        assert_eq!(found, real, "docs/PLUGINS-REFERENCE.md 的函式表要跟著 script::FUNCTIONS 更新");
         // 給 AI 的規格也不能漏
         let spec = guide.split("```text").nth(1).unwrap();
         for (f, _) in real {

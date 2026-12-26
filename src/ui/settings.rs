@@ -8,7 +8,7 @@ use eframe::egui::{
 };
 use std::sync::Arc;
 
-use super::tools::{button, dim, field, icon_button, text_width};
+use super::tools::{Moved, button, dim, field, icon_button, text_width};
 use super::text_clipped;
 use crate::backend::dialog::Pick;
 use crate::backend::fonts;
@@ -82,12 +82,14 @@ impl View {
             .corner_radius(CornerRadius::same(8))
             .inner_margin(Margin::same(14));
         // 遮罩很淡，改了外觀才看得到效果
-        let modal = Modal::new(Id::unique("settings_window")).backdrop_color(Color32::from_black_alpha(36)).frame(frame);
+        let id = Id::unique("settings_window");
+        let mut moved = Moved::new(ctx, id);
+        let modal = Modal::new(id).area(moved.area()).backdrop_color(Color32::from_black_alpha(36)).frame(frame);
         let r = modal.show(ctx, |ui| {
             ui.set_width(size.x);
             ui.set_height(size.y);
             ui.spacing_mut().item_spacing = vec2(8.0, 6.0);
-            close = self.title(ui, size.x);
+            close = self.title(ui, size.x, &mut moved);
             let body = ui.available_rect_before_wrap();
             // 視窗很窄時導覽只留圖示
             let nav_w = if size.x < 640.0 { 44.0 } else { 176.0 };
@@ -115,13 +117,15 @@ impl View {
                 ui.add_space(8.0);
             });
         });
+        moved.keep(ctx, r.response.rect.size());
         if r.should_close() || close {
             out.push(Action::CloseTool);
         }
     }
 
-    fn title(&self, ui: &mut Ui, w: f32) -> bool {
+    fn title(&self, ui: &mut Ui, w: f32, moved: &mut Moved) -> bool {
         let (r, _) = ui.allocate_exact_size(vec2(w, 30.0), Sense::hover());
+        moved.grab(ui, r);
         let c = theme::c();
         ui.painter().text(pos2(r.left() + 13.0, r.center().y), Align2::CENTER_CENTER, g::GEAR, theme::glyph(16.0), c.accent);
         ui.painter().text(pos2(r.left() + 32.0, r.center().y), Align2::LEFT_CENTER, tr!("設定"), theme::bold(14.0), c.text);
