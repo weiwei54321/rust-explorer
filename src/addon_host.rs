@@ -17,7 +17,7 @@ use crate::backend::dialog::Pick;
 use crate::backend::zipfs;
 use crate::look::{self, Look};
 use crate::model::{Action, AppState};
-use crate::script::{self, Answer, Call, Job, Place, Plan, Question, Say, Step, Value, Values, View};
+use crate::script::{self, Answer, Call, Due, Job, Place, Plan, Question, Say, Step, Value, Values, View};
 use crate::widget;
 
 /// 同一個插件兩次自動執行至少隔這麼久
@@ -27,6 +27,8 @@ const MAX_FAILS: u32 = 3;
 /// 一分鐘內自動更動檔案超過這個次數，多半是自己觸發了自己
 const MAX_CHANGES: usize = 10;
 const MAX_MANUAL: usize = 4;
+/// 超過時限這麼久還沒結束，就當作停不下來了
+const STUCK: Duration = Duration::from_secs(10);
 /// 一個插件最多留幾件等確認的事
 const MAX_PENDING: usize = 10;
 
@@ -95,7 +97,17 @@ struct Running {
     /// 什麼都沒做時不必提醒
     silent: bool,
     stop: Arc<AtomicBool>,
-    _mark: Option<Marker>,
+    due: Due,
+    /// 第一次看到它超過時限的時間；電腦睡眠醒來時，時限早就過了但它才剛要停
+    late: Option<Instant>,
+    mark: Option<Marker>,
+}
+
+impl Running {
+    /// 最晚該結束的時間；None = 正在等使用者
+    fn due(&self) -> Option<Instant> {
+        self.due.lock().ok().and_then(|d| *d)
+    }
 }
 
 /// 每個插件自動執行的紀錄
@@ -122,6 +134,8 @@ pub struct Host {
     channel: (mpsc::Sender<(u64, Msg)>, mpsc::Receiver<(u64, Msg)>),
     serial: u64,
     running: Vec<Running>,
+    /// 已經停用或放棄、但執行緒還沒結束的；不佔名額，結果也不要了
+    leaving: Vec<Running>,
     /// 等目前的視窗關掉才能給使用者看的
     out: VecDeque<Outcome>,
     looks: Vec<(String, BTreeMap<String, String>)>,
@@ -153,6 +167,7 @@ impl Default for Host {
             channel: mpsc::channel(),
             serial: 0,
             running: vec![],
+            leaving: vec![],
             out: VecDeque::new(),
             looks: vec![],
             target: RefCell::default(),
@@ -174,7 +189,8 @@ impl Default for Host {
 
 impl Host {
     pub fn busy(&self, id: &str) -> bool {
-        self.running.iter().any(|r| r.id == id)
+        // 還沒真的結束就再跑一次，停不下來的會愈積愈多
+        self.running.iter().chain(&self.leaving).any(|r| r.id == id)
     }
 
     // ───────── 外觀 ─────────
@@ -288,8 +304,10 @@ impl Host {
 
     /// 停用、移除或內容改變時：停下來，並收掉它留下的一切。
     pub fn forget(&mut self, id: &str) {
-        self.running.iter().filter(|r| r.id == id).for_each(|r| r.stop.store(true, Relaxed));
-        self.running.retain(|r| r.id != id);
+        for r in self.running.extract_if(.., |r| r.id == id) {
+            r.stop.store(true, Relaxed);
+            self.leaving.push(r);
+        }
         self.panels.retain(|p| p.id != id);
         self.pending.retain(|p| p.id != id);
         self.queue.retain(|q| q.id != id);
@@ -308,9 +326,11 @@ impl Host {
         self.serial += 1;
         let (serial, stop) = (self.serial, Arc::new(AtomicBool::new(false)));
         let silent = s.auto || s.call != Call::Main;
-        self.running.push(Running { serial, id: s.id.clone(), auto: s.auto, silent, stop: stop.clone(), _mark: Marker::new(&s.id, serial) });
+        let due = Due::new(Some(Instant::now() + script::TIME_LIMIT).into());
+        let mark = Marker::new(&s.id, serial);
+        self.running.push(Running { serial, id: s.id.clone(), auto: s.auto, silent, stop: stop.clone(), due: due.clone(), late: None, mark });
         let (tx, ctx) = (self.channel.0.clone(), ctx.clone());
-        script::thread(move || {
+        let ok = script::thread(move || {
             let (say_tx, say_ctx) = (tx.clone(), ctx.clone());
             let work = move || {
                 let (src, net) = Addons::trusted(&s.id)?;
@@ -333,6 +353,7 @@ impl Host {
                     answer: s.answer,
                     auto: s.auto,
                     stop,
+                    due,
                 };
                 script::run(&src, job, move |x| {
                     let _ = say_tx.send((serial, Msg::Say(x)));
@@ -344,12 +365,41 @@ impl Host {
             let _ = tx.send((serial, Msg::Done(r)));
             ctx.request_repaint();
         });
+        if !ok {
+            let m = tr!("記憶體不足，無法執行插件。請先關閉一些程式").to_owned();
+            let _ = self.channel.0.send((serial, Msg::Done(Err(m))));
+        }
     }
 
-    /// 程式正常結束：收掉「執行中」的標記，才不會以為是當掉。
+    /// 停不下來的插件，和多久後要再看一次。
+    fn stuck(&mut self, now: Instant) -> (Vec<String>, Option<Duration>) {
+        let (mut ids, mut next) = (vec![], None::<Duration>);
+        for r in &mut self.running {
+            let Some(due) = r.due() else {
+                r.late = None;
+                continue;
+            };
+            r.late = if now < due { None } else { r.late.or(Some(now)) };
+            let at = r.late.map_or(due, |l| l + STUCK);
+            if now >= at {
+                ids.push(r.id.clone());
+            } else {
+                next = Some(next.map_or(at - now, |n| n.min(at - now)));
+            }
+        }
+        (ids, next)
+    }
+
+    /// 程式正常結束：收掉「執行中」的標記，才不會以為是當掉。早該結束卻還在跑的留著，下次啟動時才會關掉它。
     pub fn shutdown(&mut self) {
-        self.running.iter().for_each(|r| r.stop.store(true, Relaxed));
-        self.running.clear();
+        let now = Instant::now();
+        for mut r in self.running.drain(..).chain(self.leaving.drain(..)) {
+            r.stop.store(true, Relaxed);
+            if r.due().is_some_and(|d| now > d + Duration::from_secs(1)) {
+                // 不放掉，檔案就會留下來；程式結束時系統會關閉它
+                std::mem::forget(r.mark.take());
+            }
+        }
     }
 
     fn wait(&mut self, id: &str, what: Waiting) {
@@ -511,7 +561,12 @@ pub fn tick(ctx: &Context, st: &mut AppState, folder: Option<PathBuf>) -> Vec<Ou
         }
     }
     while let Ok((serial, m)) = st.host.channel.1.try_recv() {
-        let Some(i) = st.host.running.iter().position(|r| r.serial == serial) else { continue };
+        let Some(i) = st.host.running.iter().position(|r| r.serial == serial) else {
+            if matches!(m, Msg::Done(_)) {
+                st.host.leaving.retain(|r| r.serial != serial);
+            }
+            continue;
+        };
         let (id, auto) = (st.host.running[i].id.clone(), st.host.running[i].auto);
         match m {
             Msg::Say(Say::Ask(q)) => st.host.out.push_back(Outcome::Ask(q)),
@@ -535,8 +590,12 @@ pub fn tick(ctx: &Context, st: &mut AppState, folder: Option<PathBuf>) -> Vec<Ou
             }
         }
     }
+    let (stuck, look) = st.host.stuck(Instant::now());
+    for id in stuck {
+        now.push(switch_off(st, &id, tr!("它執行太久，而且停不下來")));
+    }
     let wait = watch(ctx, st, folder);
-    if let Some(d) = wait {
+    for d in wait.into_iter().chain(look) {
         ctx.request_repaint_after(d);
     }
     if st.tool.is_none()
@@ -807,6 +866,44 @@ mod tests {
         // 只抵銷一次；之後別人放進來的同名檔案還是新的
         assert_eq!(added(&HashSet::new(), &set(&["d/b"]), &mut h.mine), vec![PathBuf::from("d/b")]);
         assert!(unfinished(Path::new("a.zip.crdownload")) && !unfinished(Path::new("a.zip")));
+    }
+
+    fn run(serial: u64, id: &str, auto: bool, due: Option<Instant>, mark: bool) -> Running {
+        let mark = if mark { Marker::new(id, serial) } else { None };
+        Running { serial, id: id.into(), auto, silent: false, stop: Arc::default(), due: Due::new(due.into()), late: None, mark }
+    }
+
+    #[test]
+    fn plugins_that_never_end_are_given_up() {
+        let (mut h, now) = (Host::default(), Instant::now());
+        let sec = Duration::from_secs;
+        h.running = vec![run(1, "ok", true, Some(now + sec(5)), false), run(2, "asking", false, None, false), run(3, "hung", true, Some(now), false)];
+        // 剛超過時限的先等一下，並記得到時候要再看
+        assert_eq!(h.stuck(now + sec(1)), (vec![], Some(sec(4))));
+        assert_eq!(h.stuck(now + sec(4)), (vec![], Some(sec(1))));
+        // 電腦睡了很久才醒來，也要從看到的時候算起
+        h.running.push(run(4, "slept", false, Some(now), false));
+        let ids = h.stuck(now + sec(4000)).0;
+        assert_eq!(ids, ["hung"]);
+        let stop = h.running[2].stop.clone();
+        h.forget("hung");
+        // 不佔位置，但真的結束之前不能再開一個
+        assert!(stop.load(Relaxed) && h.running.iter().all(|r| r.id != "hung") && h.busy("hung"));
+    }
+
+    #[test]
+    fn closing_remembers_plugins_that_never_end() {
+        let (mut h, now) = (Host::default(), Instant::now());
+        let id = |n: &str| format!("t-close-{n}-{}", std::process::id());
+        let old = now.checked_sub(Duration::from_secs(5)).unwrap();
+        h.running = vec![
+            run(1, &id("ok"), false, Some(now + Duration::from_secs(5)), true), run(2, &id("asking"), false, None, true),
+            run(3, &id("hung"), true, Some(old), true), run(4, &id("left"), true, Some(old), true),
+        ];
+        h.forget(&id("left"));
+        h.shutdown();
+        let left = |n: &str| addons::marked(&id(n));
+        assert_eq!(["ok", "asking", "hung", "left"].map(left), [false, false, true, true]);
     }
 
     #[test]

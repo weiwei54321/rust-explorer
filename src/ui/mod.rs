@@ -9,6 +9,7 @@ pub mod home;
 pub mod preview;
 pub mod settings;
 pub mod sidebar;
+pub mod takeover;
 pub mod tools;
 pub mod update;
 

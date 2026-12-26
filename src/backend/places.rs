@@ -1292,6 +1292,38 @@ fn real_case(p: &Path) -> PathBuf {
     out
 }
 
+/// Windows 傳來的資料夾路徑。名稱裡的 `%`、`~` 就是名稱，不能像網址列那樣展開。
+pub fn resolve_folder(text: &std::ffi::OsStr) -> Option<Location> {
+    let mut p = PathBuf::from(text);
+    let s = text.to_string_lossy();
+    if s.starts_with("::{") {
+        return shell_location(&s);
+    }
+    if s.len() == 2 && s.ends_with(':') {
+        p.push("\\");
+    }
+    if !p.is_absolute() && !listing::is_server_root(&p) {
+        return None;
+    }
+    // 可能卡住，由背景載入回報錯誤
+    if is_remote(&p) {
+        return (!wsl_missing(&p)).then(|| resolve_remote(&p));
+    }
+    let ok = match p.try_exists() {
+        Ok(found) => found,
+        // 沒有權限或沒有媒體：位置存在，讓載入時顯示原因
+        Err(e) => matches!(e.raw_os_error(), Some(5 | 21)),
+    };
+    ok.then(|| Location::Path(real_case(&std::path::absolute(&p).unwrap_or(p))))
+}
+
+/// 去掉結尾的反斜線，磁碟機根目錄除外
+fn resolve_remote(p: &Path) -> Location {
+    let s = p.to_string_lossy();
+    let t = s.trim_end_matches('\\');
+    if t.len() == s.len() || t.ends_with(':') { Location::Path(p.into()) } else { Location::Path(t.into()) }
+}
+
 /// 解析使用者在網址列輸入的文字：環境變數、`~`、引號、已知名稱（「下載」「本機」）、`shell:` 等。
 pub fn resolve_text(text: &str) -> Option<Location> {
     let t = text.trim().trim_matches('"').trim();
@@ -1425,6 +1457,29 @@ mod tests {
         assert_eq!(resolve_text("::{F02C1A0D-BE21-4350-88B0-7367FC96EF3C}"), Some(Location::Network));
         for bad in ["", "  ", "https://example.com", r"C:\不存在的東西", "Windows", "a|b", r"C:\a*b", "%"] {
             assert_eq!(resolve_text(bad), None, "{bad}");
+        }
+    }
+
+    #[test]
+    fn folders_from_windows_are_literal() {
+        let d = std::env::temp_dir().join(format!("explorer-folder-{}", std::process::id()));
+        let names = ["%TEMP%", "~", "a & b 'c' #%20", "--restore-explorer", " 中文 空白", "下載"];
+        for n in names {
+            let p = d.join(n);
+            std::fs::create_dir_all(&p).unwrap();
+            for t in [p.display().to_string(), format!(r"{}\", p.display())] {
+                let Some(Location::Path(got)) = resolve_folder(t.as_ref()) else { panic!("{t}") };
+                assert_eq!((got.file_name().unwrap(), one_form(&got)), (n.as_ref(), one_form(&p)));
+            }
+        }
+        std::fs::remove_dir_all(&d).unwrap();
+        let path = |s: &str| resolve_folder(s.as_ref());
+        for root in [r"C:\", "C:", "c:\\"] {
+            assert_eq!(path(root), Some(Location::Path(r"C:\".into())), "{root}");
+        }
+        assert_eq!(path(r"\\nas\共用 區\"), Some(Location::Path(r"\\nas\共用 區".into())));
+        for bad in ["", "下載", "a", r"..\a", r"C:\沒有這個", "%TEMP%", "--script"] {
+            assert_eq!(path(bad), None, "{bad}");
         }
     }
 

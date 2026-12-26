@@ -6,8 +6,8 @@ use std::collections::BTreeMap;
 use std::fmt::Write;
 use std::path::{Component, Path, PathBuf};
 use std::rc::Rc;
-use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::Relaxed};
+use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
@@ -75,7 +75,9 @@ pub const FUNCTIONS: [(&str, Option<Perm>); 52] = [
     ("is_auto", None),
 ];
 
-const TIME_LIMIT: Duration = Duration::from_secs(if cfg!(test) { 3 } else { 15 });
+pub const TIME_LIMIT: Duration = Duration::from_secs(if cfg!(test) { 3 } else { 15 });
+/// 一次執行最多做幾個運算。語言自己的上限管不到陣列功能裡呼叫的函式，每次呼叫都從頭算。
+const MAX_OPERATIONS: u64 = 50_000_000;
 const MAX_STEPS: usize = 10_000;
 const MAX_LIST: usize = 20_000;
 const MAX_TEXT: u64 = 2 << 20;
@@ -84,13 +86,16 @@ const MAX_STRING: usize = 4 << 20;
 /// 語言裡一個陣列最多幾項
 const MAX_ARRAY: usize = 100_000;
 pub const MAX_BYTES: usize = 64 << 20;
-/// 一次執行裡，圖片與檔案內容加起來最多佔這麼多記憶體
+/// 一次執行裡，圖片、檔案內容和交給介面的畫面加起來最多佔這麼多記憶體
 const MAX_HELD: usize = 512 << 20;
-/// 一次執行最多讓整個程式多用這麼多記憶體。語言本身的上限管不到函式帶著的資料。
-const MAX_MEMORY: usize = 1 << 30;
-/// 層層包起來的資料是一層層遞迴放掉的。能包幾層由記憶體上限決定，實測每一層要的堆疊不到佔用記憶體的三倍；
-/// 這只是保留位址，用到才真的佔記憶體。
-const STACK: usize = 4 * MAX_MEMORY;
+/// 腳本的變數最多佔這麼多記憶體，`MAX_HELD` 和計畫的內容另外算。語言本身的上限管不到函式帶著的資料。
+const MAX_MEMORY: usize = 256 << 20;
+/// 層層包起來的資料是一層層遞迴放掉的。能包幾層由記憶體上限決定，實測要的堆疊不到佔用記憶體的三倍，
+/// 所以最小的也要五倍；要不到大的才用小的。這只是保留位址，用到才真的佔記憶體。
+const STACKS: [usize; 4] = [16 * MAX_MEMORY, 12 * MAX_MEMORY, 8 * MAX_MEMORY, 5 * MAX_MEMORY];
+/// 程式參數、連網的標頭加起來最多幾個位元組
+const MAX_ARGS: usize = MAX_STRING;
+const MAX_HEADERS: usize = 256 << 10;
 /// 一次執行的訊息加起來最多幾個字；介面最多顯示 20 萬字，留一點給換行和說明
 const MAX_SAID: usize = 198_000;
 /// 計畫裡要寫的內容總量
@@ -260,7 +265,11 @@ pub struct Job {
     pub auto: bool,
     /// 設為 true 就中途停下
     pub stop: Arc<AtomicBool>,
+    pub due: Due,
 }
+
+/// 最晚什麼時候該結束；None = 正在等使用者
+pub type Due = Arc<Mutex<Option<Instant>>>;
 
 /// 執行途中要主程式處理的事
 pub enum Say {
@@ -296,29 +305,39 @@ impl Question {
 
 // ───────────── 大塊資料 ─────────────
 
-/// 佔用的記憶體；放掉時自動扣回。
 #[derive(Debug)]
-struct Hold(usize, Arc<AtomicUsize>);
-impl Drop for Hold {
-    fn drop(&mut self) {
-        self.1.fetch_sub(self.0, Relaxed);
-    }
+enum Big {
+    Bytes(Arc<Vec<u8>>),
+    Picture(Arc<ColorImage>),
 }
 
-fn hold(total: &Arc<AtomicUsize>, n: usize) -> Res<Arc<Hold>> {
-    if total.fetch_add(n, Relaxed) + n > MAX_HELD {
-        total.fetch_sub(n, Relaxed);
-        return fail(tr!("同時處理的圖片和檔案太大，已經停止"));
+/// 大塊資料佔用的記憶體，不算在腳本的變數裡；放掉時自動扣回。
+#[derive(Debug)]
+struct Hold {
+    size: usize,
+    total: Rc<Cell<usize>>,
+    keep: Big,
+}
+impl Drop for Hold {
+    fn drop(&mut self) {
+        let owners = match &self.keep {
+            Big::Bytes(b) => Arc::strong_count(b),
+            Big::Picture(p) => Arc::strong_count(p),
+        };
+        // 計畫或介面還拿著的不是在這裡放掉，到執行結束都算還在用
+        if owners == 1 {
+            count(self.size as isize);
+            self.total.set(self.total.get() - self.size);
+        }
     }
-    Ok(Arc::new(Hold(n, total.clone())))
 }
 
 /// 檔案內容。不用腳本語言自己的位元組陣列，那個有長度上限，也會一直複製。
 #[derive(Clone, Debug)]
-pub struct Data(Arc<Vec<u8>>, #[allow(dead_code)] Arc<Hold>);
+pub struct Data(Arc<Vec<u8>>, #[allow(dead_code)] Rc<Hold>);
 
 #[derive(Clone, Debug)]
-pub struct Img(Arc<ColorImage>, #[allow(dead_code)] Arc<Hold>);
+pub struct Img(Arc<ColorImage>, #[allow(dead_code)] Rc<Hold>);
 impl Img {
     pub fn image(&self) -> Arc<ColorImage> {
         self.0.clone()
@@ -337,11 +356,11 @@ fn too_long<T>() -> Res<T> {
     Err(EvalAltResult::ErrorDataTooLarge("Length of string".into(), Position::NONE).into())
 }
 
-/// 超過一段文字的上限就停下來
-struct Short(String);
+/// 超過長度就停下來
+struct Short(String, usize);
 impl Write for Short {
     fn write_str(&mut self, s: &str) -> std::fmt::Result {
-        if self.0.len() + s.len() > MAX_STRING {
+        if self.0.len() + s.len() > self.1 {
             return Err(std::fmt::Error);
         }
         self.0.push_str(s);
@@ -349,16 +368,66 @@ impl Write for Short {
     }
 }
 fn short(f: impl FnOnce(&mut Short) -> std::fmt::Result) -> Res<String> {
-    let mut out = Short(String::new());
+    let mut out = Short(String::new(), MAX_STRING);
     if f(&mut out).is_err() { too_long() } else { Ok(out.0) }
 }
 
 /// 把任何值變成文字。直接用 `to_string` 會先全部組好才知道太長。
 pub fn show(v: &Dynamic) -> Res<String> {
-    short(|out| write!(out, "{v}"))
+    short(|out| plain(out, v, false))
 }
 
-/// 函式只寫名稱：它帶著的資料可以一層加倍一層，二十幾層就用完記憶體。
+/// 照語言自己的寫法寫成文字，但函式只寫名稱：它帶著的資料可以一層加倍一層，二十幾層就用完記憶體。
+/// `inside`：在陣列或對應表裡，文字要加引號。
+pub fn plain(out: &mut dyn Write, v: &Dynamic, inside: bool) -> std::fmt::Result {
+    if let Some(a) = v.read_lock::<Array>() {
+        plain_array(out, &a)
+    } else if let Some(m) = v.read_lock::<Map>() {
+        plain_map(out, &m)
+    } else if let Some(f) = v.read_lock::<FnPtr>() {
+        write!(out, "Fn({})", f.fn_name())
+    } else if v.is_shared() {
+        plain(out, &v.clone().flatten(), inside)
+    } else if inside {
+        write!(out, "{v:?}")
+    } else {
+        write!(out, "{v}")
+    }
+}
+fn plain_array(out: &mut dyn Write, a: &Array) -> std::fmt::Result {
+    out.write_str("[")?;
+    for (i, x) in a.iter().enumerate() {
+        out.write_str(if i > 0 { ", " } else { "" })?;
+        plain(out, x, true)?;
+    }
+    out.write_str("]")
+}
+fn plain_map(out: &mut dyn Write, m: &Map) -> std::fmt::Result {
+    out.write_str("#{")?;
+    for (i, (k, x)) in m.iter().enumerate() {
+        write!(out, "{}{k:?}: ", if i > 0 { ", " } else { "" })?;
+        plain(out, x, true)?;
+    }
+    out.write_str("}")
+}
+
+/// 複製這個值大約要多少記憶體；從 `left` 扣，扣完就回傳 None。文字和函式帶著的變數是共用的，不會真的複製。
+fn weigh(v: &Dynamic, left: usize) -> Option<usize> {
+    let left = left.checked_sub(size_of::<Dynamic>())?;
+    if v.is_shared() {
+        Some(left)
+    } else if let Some(a) = v.read_lock::<Array>() {
+        a.iter().try_fold(left, |n, x| weigh(x, n))
+    } else if let Some(m) = v.read_lock::<Map>() {
+        m.iter().try_fold(left, |n, (k, x)| weigh(x, n.checked_sub(k.len() + 32)?))
+    } else if let Some(f) = v.read_lock::<FnPtr>() {
+        f.iter_curry().try_fold(left.checked_sub(64)?, |n, x| weigh(x, n))
+    } else {
+        Some(left)
+    }
+}
+
+/// 和 `plain` 一樣，函式只寫名稱
 fn json(out: &mut Short, v: &Dynamic) -> std::fmt::Result {
     if let Ok(m) = v.as_map_ref() {
         return json_map(out, &m);
@@ -418,15 +487,15 @@ fn sized(e: &mut Engine) {
         if a.len() + more > MAX_ARRAY {
             return Err(EvalAltResult::ErrorDataTooLarge("Size of array/BLOB".into(), Position::NONE).into());
         }
-        if more.saturating_mul(show(&item)?.len()) > 16 * MAX_STRING {
-            return too_long();
+        if weigh(&item, 16 * MAX_STRING / more).is_none() {
+            return Err(EvalAltResult::ErrorDataTooLarge("Size of array/BLOB".into(), Position::NONE).into());
         }
         a.resize(a.len() + more, item);
         Ok(())
     });
     for name in ["to_string", "print", "to_debug", "debug"] {
-        e.register_fn(name, |a: &mut Array| short(|out| write!(out, "{a:?}")));
-        e.register_fn(name, |m: &mut Map| short(|out| write!(out, "#{m:?}")));
+        e.register_fn(name, |a: &mut Array| short(|out| plain_array(out, a)));
+        e.register_fn(name, |m: &mut Map| short(|out| plain_map(out, m)));
     }
     e.register_fn("to_json", |m: &mut Map| short(|out| json_map(out, m)));
     // 內建的會把文字當成函式名稱去呼叫，但找一段文字在哪裡時要的是比對
@@ -451,7 +520,7 @@ pub fn engine() -> Engine {
     // 綁進函式的資料不算在大小限制裡，可以一直疊到記憶體用完
     e.disable_symbol("curry");
     e.set_optimization_level(OptimizationLevel::None);
-    e.set_max_operations(50_000_000)
+    e.set_max_operations(MAX_OPERATIONS)
         .set_max_call_levels(48)
         .set_max_expr_depths(64, 48)
         .set_max_string_size(MAX_STRING)
@@ -492,7 +561,7 @@ struct Host {
     /// 記住的設定；第一次用到才讀
     saved: Option<BTreeMap<String, Value>>,
     values: Values,
-    held: Arc<AtomicUsize>,
+    held: Rc<Cell<usize>>,
 }
 
 /// 名稱會被 Windows 當成裝置
@@ -578,7 +647,7 @@ impl Host {
 
     fn push(&mut self, s: Step) -> Res<()> {
         let path = |p: &Path| p.as_os_str().len();
-        self.planned += match &s {
+        let size = match &s {
             Step::WriteText(p, t) | Step::Rename(p, t) => path(p) + t.len(),
             Step::WriteBytes(p, b) | Step::Replace(p, b) => path(p) + b.len(),
             Step::CopyTo(a, b) | Step::MoveTo(a, b) => path(a) + path(b),
@@ -586,8 +655,13 @@ impl Host {
             Step::CopyText(t) | Step::OpenUrl(t) => t.len(),
             Step::Run(p, a) => p.len() + a.iter().map(String::len).sum::<usize>(),
         };
+        self.planned += size;
         if self.plan.steps.len() >= MAX_STEPS || self.planned > MAX_PLANNED {
             return fail(tr!("要做的事太多，已經停止"));
+        }
+        // 計畫裡的內容由 `MAX_PLANNED` 限制，不佔腳本的額度；檔案內容已經另外算了
+        if !matches!(s, Step::WriteBytes(..) | Step::Replace(..)) {
+            count(-(size as isize));
         }
         self.plan.steps.push(s);
         Ok(())
@@ -622,12 +696,52 @@ impl Host {
         }
     }
 
+    /// 還放不放得下這麼多大塊資料
+    fn room(&self, n: usize) -> Res<()> {
+        if self.held.get().saturating_add(n) > MAX_HELD { fail(tr!("同時處理的圖片和檔案太大，已經停止")) } else { Ok(()) }
+    }
+
+    fn hold(&self, size: usize, keep: Big) -> Res<Rc<Hold>> {
+        self.room(size)?;
+        self.held.set(self.held.get() + size);
+        count(-(size as isize));
+        Ok(Rc::new(Hold { size, total: self.held.clone(), keep }))
+    }
+
+    /// 即將交給介面的東西改算成大塊資料；`before` 是開始準備它之前的 `USED`。
+    fn give(&self, before: isize) -> Res<()> {
+        let n = usize::try_from(USED.get().wrapping_sub(before)).unwrap_or(0);
+        self.room(n)?;
+        self.held.set(self.held.get() + n);
+        USED.set(before);
+        Ok(())
+    }
+
+    /// 把很多個值變成文字，加起來最多 `most` 個位元組；超過就用 `why` 回報。
+    fn texts<'a>(&self, all: impl Iterator<Item = (&'a str, &'a Dynamic)>, most: usize, why: &str) -> Res<Vec<(String, String)>> {
+        let mut left = most;
+        let mut out = vec![];
+        for (k, v) in all {
+            self.alive()?;
+            // 每一項本身也佔地方，空白的也要算
+            let Some(n) = left.checked_sub(k.len() + 32) else { return fail(why) };
+            let mut t = Short(String::new(), n);
+            if plain(&mut t, v, false).is_err() {
+                return fail(why);
+            }
+            left = n - t.0.len();
+            out.push((k.to_owned(), t.0));
+        }
+        Ok(out)
+    }
+
     fn data(&self, b: Vec<u8>) -> Res<Data> {
+        self.alive()?;
         if b.len() > MAX_BYTES {
             return fail(tr!("內容太大，插件一次最多處理 64 MB"));
         }
-        let h = hold(&self.held, b.len())?;
-        Ok(Data(Arc::new(b), h))
+        let (n, b) = (b.capacity(), Arc::new(b));
+        Ok(Data(b.clone(), self.hold(n, Big::Bytes(b))?))
     }
 
     fn read(&self, text: &str) -> Res<Data> {
@@ -640,14 +754,15 @@ impl Host {
     }
 
     fn image(&self, c: ColorImage) -> Res<Img> {
-        let h = hold(&self.held, c.pixels().len() * 4)?;
-        Ok(Img(Arc::new(c), h))
+        let (n, c) = (c.pixels().len() * 4, Arc::new(c));
+        Ok(Img(c.clone(), self.hold(n, Big::Picture(c))?))
     }
 
     /// 先看尺寸，超過上限的不解碼。
     fn decode(&self, b: &[u8]) -> Res<Img> {
+        self.alive()?;
         match image_edit::size(b) {
-            Some((w, h)) if image_edit::fits(w.into(), h.into()) => {}
+            Some((w, h)) if image_edit::fits(w.into(), h.into()) => self.room(w as usize * h as usize * 4)?,
             Some(_) => return fail(tr!("圖片尺寸太大")),
             None => return fail(tr!("看不懂這個圖片格式")),
         }
@@ -709,6 +824,17 @@ struct Counting;
 #[global_allocator]
 static COUNTING: Counting = Counting;
 
+/// 系統替每一塊記憶體多花的位元組
+const EXTRA: isize = 16;
+
+/// 要到了才算
+fn got(p: *mut u8, n: isize) -> *mut u8 {
+    if !p.is_null() {
+        count(n);
+    }
+    p
+}
+
 fn count(n: isize) {
     // 執行緒結束的途中可能已經讀不到
     let _ = USED.try_with(|u| {
@@ -721,47 +847,44 @@ fn count(n: isize) {
 // SAFETY: 全部原樣轉給 System，只多做加減；計數不會配置記憶體，也不會 panic
 unsafe impl GlobalAlloc for Counting {
     unsafe fn alloc(&self, l: Layout) -> *mut u8 {
-        count(l.size() as isize);
-        unsafe { System.alloc(l) }
+        got(unsafe { System.alloc(l) }, l.size() as isize + EXTRA)
     }
     unsafe fn alloc_zeroed(&self, l: Layout) -> *mut u8 {
-        count(l.size() as isize);
-        unsafe { System.alloc_zeroed(l) }
+        got(unsafe { System.alloc_zeroed(l) }, l.size() as isize + EXTRA)
     }
     unsafe fn dealloc(&self, p: *mut u8, l: Layout) {
-        count(-(l.size() as isize));
+        count(-(l.size() as isize + EXTRA));
         unsafe { System.dealloc(p, l) }
     }
     unsafe fn realloc(&self, p: *mut u8, l: Layout, n: usize) -> *mut u8 {
-        count(n as isize - l.size() as isize);
-        unsafe { System.realloc(p, l, n) }
+        got(unsafe { System.realloc(p, l, n) }, n as isize - l.size() as isize)
     }
 }
 
-/// 整個程式目前用掉的記憶體；0 = 不知道
-fn memory() -> usize {
-    use windows::Win32::System::{ProcessStatus::*, Threading::GetCurrentProcess};
-    let mut m = PROCESS_MEMORY_COUNTERS_EX { cb: size_of::<PROCESS_MEMORY_COUNTERS_EX>() as u32, ..Default::default() };
-    let ok = unsafe { K32GetProcessMemoryInfo(GetCurrentProcess(), (&raw mut m).cast(), m.cb) };
-    if ok.as_bool() { m.PrivateUsage } else { 0 }
+/// 在別的執行緒配置的東西換成自己的一份。直接在這裡放掉，會變成還了沒借過的記憶體。
+fn adopt<T: Clone>(t: T) -> T {
+    let own = t.clone();
+    let used = USED.get();
+    drop(t);
+    USED.set(used);
+    own
 }
 
 /// 從現在起，這條執行緒有沒有多用超過 `MAX_MEMORY`。
 fn too_much() -> impl Fn() -> bool {
-    let (used, all) = (USED.get(), memory());
-    move || {
-        USED.get().wrapping_sub(used) > MAX_MEMORY as isize && {
-            // 交給介面、由介面放掉的圖片還算在這裡，所以再和整個程式的用量核對
-            let now = memory();
-            now == 0 || now > all + MAX_MEMORY
-        }
-    }
+    let used = USED.get();
+    move || USED.get().wrapping_sub(used) > MAX_MEMORY as isize
 }
 
-/// 執行腳本用的執行緒，堆疊特別大（見 `STACK`）；要不到就用小一點的。
-pub fn thread(work: impl FnOnce() + Send + 'static) {
-    let work = Arc::new(std::sync::Mutex::new(Some(work)));
-    for size in [STACK, STACK / 4, STACK / 16] {
+/// 執行腳本用的執行緒，堆疊特別大（見 `STACKS`）。回傳有沒有開始。
+#[must_use]
+pub fn thread(work: impl FnOnce() + Send + 'static) -> bool {
+    start(&STACKS, work)
+}
+
+fn start(sizes: &[usize], work: impl FnOnce() + Send + 'static) -> bool {
+    let work = Arc::new(Mutex::new(Some(work)));
+    sizes.iter().any(|size| {
         let w = work.clone();
         let go = move || {
             let w = w.lock().ok().and_then(|mut w| w.take());
@@ -769,10 +892,8 @@ pub fn thread(work: impl FnOnce() + Send + 'static) {
                 w();
             }
         };
-        if std::thread::Builder::new().stack_size(size).spawn(go).is_ok() {
-            return;
-        }
-    }
+        std::thread::Builder::new().stack_size(*size).spawn(go).is_ok()
+    })
 }
 
 fn good_name(n: &str) -> Res<()> {
@@ -965,7 +1086,8 @@ fn files(e: &mut Engine, host: &Rc<RefCell<Host>>) {
         if program.trim().is_empty() || program.contains(char::is_control) {
             return fail(tr!("沒有指定要執行的程式"));
         }
-        let args: Vec<String> = args.iter().map(show).collect::<Res<_>>()?;
+        let args = h.texts(args.iter().map(|a| ("", a)), MAX_ARGS, tr!("程式參數太長"))?;
+        let args: Vec<String> = args.into_iter().map(|a| a.1).collect();
         if args.iter().any(|a| a.contains('\0')) {
             return fail(tr!("程式參數裡有無效的字元"));
         }
@@ -1014,25 +1136,26 @@ fn binary(e: &mut Engine, host: &Rc<RefCell<Host>>) {
 
     let edit = |e: &mut Engine, name: &str, f: fn(&Host, &Img, [i64; 4]) -> Res<Img>| {
         let (a, b, c) = (host.clone(), host.clone(), host.clone());
+        let run = move |h: &Host, i: &Img, n: [i64; 4]| h.alive().and_then(|()| f(h, i, n));
         match name {
-            "rotate" => _ = e.register_fn(name, move |i: Img, x: i64| f(&a.borrow(), &i, [x, 0, 0, 0])),
-            "resize" => _ = e.register_fn(name, move |i: Img, x: i64, y: i64| f(&b.borrow(), &i, [x, y, 0, 0])),
-            _ => _ = e.register_fn(name, move |i: Img, x: i64, y: i64, w: i64, h: i64| f(&c.borrow(), &i, [x, y, w, h])),
+            "rotate" => _ = e.register_fn(name, move |i: Img, x: i64| run(&a.borrow(), &i, [x, 0, 0, 0])),
+            "resize" => _ = e.register_fn(name, move |i: Img, x: i64, y: i64| run(&b.borrow(), &i, [x, y, 0, 0])),
+            _ => _ = e.register_fn(name, move |i: Img, x: i64, y: i64, w: i64, h: i64| run(&c.borrow(), &i, [x, y, w, h])),
         }
     };
     edit(e, "rotate", |h, i, [deg, ..]| {
         if deg % 90 != 0 {
             return fail(tr!("只能轉 90 度的倍數"));
         }
-        // 先登記要用的記憶體再做
-        let _more = hold(&h.held, i.0.pixels().len() * 4)?;
+        // 先確定放得下再做；過程中還要一份一樣大的
+        h.room(i.0.pixels().len() * 8)?;
         h.image(image_edit::rotate((*i.0).clone(), deg / 90))
     });
     edit(e, "resize", |h, i, [w, y, ..]| {
         if !image_edit::fits(w, y) {
             return fail(tr!("圖片尺寸太大或不正確"));
         }
-        let _more = hold(&h.held, (w * y * 4) as usize)?;
+        h.room((w * y * 8) as usize)?;
         match image_edit::resize(&i.0, w as u32, y as u32) {
             Some(c) => h.image(c),
             None => fail(tr!("無法處理這張圖片")),
@@ -1044,11 +1167,15 @@ fn binary(e: &mut Engine, host: &Rc<RefCell<Host>>) {
         if !inside(x, w, iw) || !inside(y, t, ih) {
             return fail(tr!("裁切的範圍超出圖片"));
         }
+        h.room((w * t * 4) as usize)?;
         h.image(image_edit::crop(&i.0, x as usize, y as usize, w as usize, t as usize))
     });
-    let save = |h: &Host, i: &Img, q: Option<u8>| match image_edit::encode(&i.0, q) {
-        Some(b) => h.data(b),
-        None => fail(tr!("無法處理這張圖片")),
+    let save = |h: &Host, i: &Img, q: Option<u8>| {
+        h.alive()?;
+        match image_edit::encode(&i.0, q) {
+            Some(b) => h.data(b),
+            None => fail(tr!("無法處理這張圖片")),
+        }
     };
     let h = host.clone();
     e.register_fn("to_png", move |i: Img| save(&h.borrow(), &i, None));
@@ -1060,45 +1187,45 @@ fn binary(e: &mut Engine, host: &Rc<RefCell<Host>>) {
         let mut h = h.borrow_mut();
         h.need(Perm::Write)?;
         let file = h.fresh(p)?;
-        h.push(Step::WriteBytes(file, d.0))
+        h.push(Step::WriteBytes(file, d.0.clone()))
     });
     let h = host.clone();
     e.register_fn("overwrite_bytes", move |p: &str, d: Data| -> Res<()> {
         let mut h = h.borrow_mut();
         h.need(Perm::Overwrite)?;
         let file = h.existing(p)?;
-        h.push(Step::Replace(file, d.0))
+        h.push(Step::Replace(file, d.0.clone()))
     });
     let h = host.clone();
     e.register_fn("overwrite_text", move |p: &str, t: &str| -> Res<()> {
         let mut h = h.borrow_mut();
         h.need(Perm::Overwrite)?;
         let file = h.existing(p)?;
-        h.push(Step::Replace(file, Arc::new(t.into())))
+        let d = h.data(t.into())?;
+        h.push(Step::Replace(file, d.0.clone()))
     });
-}
-
-/// 標頭
-fn pairs(m: &Map) -> Res<Vec<(String, String)>> {
-    m.iter().map(|(k, v)| Ok((k.to_string(), show(v)?))).collect()
 }
 
 fn network(e: &mut Engine, host: &Rc<RefCell<Host>>, end: &Rc<Cell<Instant>>) {
     // 不握著 host 連線，才不會擋到別的功能
     let fetch = {
         let (host, end) = (host.clone(), end.clone());
-        move |url: &str, body: Option<Vec<u8>>, headers: Map| -> Res<Map> {
-            let hosts = {
+        move |url: &str, body: Option<&[u8]>, headers: Map| -> Res<Map> {
+            // 請求會交給另一條執行緒，由它放掉
+            let before = USED.get();
+            let (hosts, headers) = {
                 let mut h = host.borrow_mut();
                 h.need(Perm::Network)?;
                 h.fetches += 1;
                 if h.fetches > MAX_FETCHES {
                     return fail(tr!("連線次數太多，已經停止"));
                 }
-                h.hosts.clone()
+                let headers = h.texts(headers.iter().map(|(k, v)| (k.as_str(), v)), MAX_HEADERS, tr!("連網的標頭太長"))?;
+                (h.hosts.clone(), headers)
             };
-            let r = http::Request { url: url.into(), body, headers: pairs(&headers)?, hosts, deadline: end.get() };
-            let r = http::fetch(r).or_else(fail)?;
+            let r = http::fetch(http::Request { url: url.into(), body: body.map(<[u8]>::to_vec), headers, hosts, deadline: end.get() });
+            USED.set(before);
+            let r = adopt(r.map_err(adopt).or_else(fail)?);
             let mut m = Map::new();
             m.insert("ok".into(), (200..300).contains(&r.status).into());
             m.insert("status".into(), i64::from(r.status).into());
@@ -1112,13 +1239,13 @@ fn network(e: &mut Engine, host: &Rc<RefCell<Host>>, end: &Rc<Cell<Instant>>) {
     let f = fetch.clone();
     e.register_fn("http_get", move |u: &str, h: Map| f(u, None, h));
     let f = fetch.clone();
-    e.register_fn("http_post", move |u: &str, b: &str, h: Map| f(u, Some(b.into()), h));
-    e.register_fn("http_post", move |u: &str, b: Data, h: Map| fetch(u, Some(b.0.to_vec()), h));
+    e.register_fn("http_post", move |u: &str, b: &str, h: Map| f(u, Some(b.as_bytes()), h));
+    e.register_fn("http_post", move |u: &str, b: Data, h: Map| fetch(u, Some(&b.0), h));
     e.register_fn("encode_url", |s: &str| http::encode(s, true));
 }
 
 /// 輸入框、面板、外觀、記住的設定
-fn interface(e: &mut Engine, host: &Rc<RefCell<Host>>, end: &Rc<Cell<Instant>>, say: &Rc<dyn Fn(Say)>) {
+fn interface(e: &mut Engine, host: &Rc<RefCell<Host>>, end: &Rc<Cell<Instant>>, due: &Due, say: &Rc<dyn Fn(Say)>) {
     for (name, kind, params, least) in widget::BUILDERS {
         for n in least..=params.len() {
             let make = move |a: &[Dynamic]| {
@@ -1140,7 +1267,7 @@ fn interface(e: &mut Engine, host: &Rc<RefCell<Host>>, end: &Rc<Cell<Instant>>, 
         }
     }
 
-    let (h, s, end) = (host.clone(), say.clone(), end.clone());
+    let (h, s, end, due) = (host.clone(), say.clone(), end.clone(), due.clone());
     e.register_fn("ask", move |title: &str, fields: Array| -> Res<Dynamic> {
         let (rx, q) = {
             let mut h = h.borrow_mut();
@@ -1152,18 +1279,23 @@ fn interface(e: &mut Engine, host: &Rc<RefCell<Host>>, end: &Rc<Cell<Instant>>, 
             if h.asks > MAX_ASKS {
                 return fail(tr!("問太多次了，已經停止"));
             }
+            let before = USED.get();
             let fields = widget::widgets(&fields).or_else(fail)?;
             let mut values = Values::default();
             widget::defaults(&fields, &mut values);
             let (reply, rx) = mpsc::channel();
             let title = title.chars().filter(|c| !c.is_control() && !addons::bidi(*c)).take(200).collect();
-            (rx, Question { id: h.id.clone(), title, fields, values, granted: vec![], reply })
+            let q = Question { id: h.id.clone(), title, fields, values, granted: vec![], reply };
+            h.give(before)?;
+            (rx, q)
         };
         let begin = Instant::now();
+        set_due(&due, None);
         s(Say::Ask(q));
-        let a = rx.recv();
+        let a = rx.recv().map(adopt);
         // 等使用者的時間不算
         end.set(end.get() + begin.elapsed());
+        set_due(&due, Some(end.get()));
         let mut h = h.borrow_mut();
         let Ok(a) = a else {
             // 按了取消就別再問，否則關不掉
@@ -1191,8 +1323,11 @@ fn interface(e: &mut Engine, host: &Rc<RefCell<Host>>, end: &Rc<Cell<Instant>>, 
         let (h, s) = (host.clone(), say.clone());
         e.register_fn(show, move |title: &str, w: Array| -> Res<()> {
             h.borrow_mut().view(Perm::Ui)?;
+            let before = USED.get();
             let title = title.chars().filter(|c| !c.is_control() && !addons::bidi(*c)).take(100).collect();
-            s(Say::Show(View { title, place, widgets: widget::widgets(&w).or_else(fail)? }));
+            let view = View { title, place, widgets: widget::widgets(&w).or_else(fail)? };
+            h.borrow().give(before)?;
+            s(Say::Show(view));
             Ok(())
         });
         let (h, s) = (host.clone(), say.clone());
@@ -1240,12 +1375,28 @@ impl Host {
     }
 }
 
+fn set_due(d: &Due, at: Option<Instant>) {
+    if let Ok(mut d) = d.lock() {
+        *d = at;
+    }
+}
+
+/// 可以執行多久
+fn time_limit() -> Duration {
+    #[cfg(test)]
+    if let Some(d) = tests::LIMIT.get() {
+        return d;
+    }
+    TIME_LIMIT
+}
+
 /// 在背景執行緒執行。回傳排好的計畫，或給使用者看的錯誤；途中的事用 `say` 通知。
 pub fn run(src: &str, job: Job, say: impl Fn(Say) + 'static) -> Result<Plan, String> {
     let given: Vec<PathBuf> = job.folder.iter().chain(&job.selected).cloned().collect();
     let roots = given.iter().filter_map(|p| std::fs::canonicalize(p).ok()).collect();
     let own = crate::settings::file().and_then(|f| std::fs::canonicalize(f.parent()?).ok());
-    let end = Rc::new(Cell::new(Instant::now() + TIME_LIMIT));
+    let end = Rc::new(Cell::new(Instant::now() + time_limit()));
+    set_due(&job.due, Some(end.get()));
     let host = Rc::new(RefCell::new(Host {
         perms: job.perms,
         folder: job.folder,
@@ -1264,7 +1415,7 @@ pub fn run(src: &str, job: Job, say: impl Fn(Say) + 'static) -> Result<Plan, Str
         fetches: 0,
         saved: None,
         values: job.answer.values.clone(),
-        held: Arc::default(),
+        held: Rc::default(),
     }));
     host.borrow_mut().grant(&job.answer);
     let say: Rc<dyn Fn(Say)> = Rc::new(say);
@@ -1272,14 +1423,26 @@ pub fn run(src: &str, job: Job, say: impl Fn(Say) + 'static) -> Result<Plan, Str
     files(&mut e, &host);
     binary(&mut e, &host);
     network(&mut e, &host, &end);
-    interface(&mut e, &host, &end, &say);
+    interface(&mut e, &host, &end, &job.due, &say);
     let picked: Vec<String> = job.selected.iter().filter_map(|p| text(p)).collect();
     e.register_fn("selected", move || -> Array { picked.iter().cloned().map(Into::into).collect() });
     let stop = job.stop;
     let full = too_much();
-    e.on_progress(move |n| {
-        let over = full() || n % 64 == 0 && (stop.load(Relaxed) || Instant::now() > end.get());
-        over.then(|| "".into())
+    // 語言傳來的次數在陣列功能裡每次呼叫都重來，所以自己算。有些功能（像 `sort_by`）會把錯誤吞掉，停過就要一直停
+    let (done, over) = (Cell::new(0u64), Rc::new(Cell::new(false)));
+    let halt = over.clone();
+    #[cfg(not(test))]
+    let most = MAX_OPERATIONS;
+    #[cfg(test)]
+    let most = tests::MOST.get();
+    e.on_progress(move |_| {
+        let n = done.get() + 1;
+        done.set(n);
+        if !halt.get() {
+            let late = n % 16 == 0 && Instant::now() > end.get();
+            halt.set(late || n > most || stop.load(Relaxed) || full());
+        }
+        halt.get().then_some(Dynamic::UNIT)
     });
 
     let mut scope = Scope::new();
@@ -1295,6 +1458,12 @@ pub fn run(src: &str, job: Job, say: impl Fn(Say) + 'static) -> Result<Plan, Str
             e.call_fn_with_options::<Dynamic>(o, &mut scope, &ast, name, args).map(|_| ())
         }
     });
+    let r = if over.get() {
+        let at = r.err().map_or(Position::NONE, |e| e.position());
+        Err(EvalAltResult::ErrorTerminated(Dynamic::UNIT, at).into())
+    } else {
+        r
+    };
     if let Err(err) = r {
         return Err(explain(&err));
     }
@@ -1334,6 +1503,10 @@ mod tests {
     thread_local! {
         /// 真的去碰過磁碟或網路的路徑
         pub(super) static TOUCHED: RefCell<Vec<PathBuf>> = const { RefCell::new(vec![]) };
+        /// 這條執行緒跑腳本的時限；機器忙的時候才不會誤判
+        pub(super) static LIMIT: Cell<Option<Duration>> = const { Cell::new(None) };
+        /// 最多幾個運算；調小才不用等很久
+        pub(super) static MOST: Cell<u64> = const { Cell::new(MAX_OPERATIONS) };
     }
 
     struct Tmp(PathBuf);
@@ -1604,6 +1777,7 @@ mod tests {
     #[test]
     fn one_call_cannot_blow_up() {
         let t = Tmp::new("blow");
+        LIMIT.set(Some(TIME_LIMIT * 20));
         let start = r#"let s = ""; s.pad(30000, "x"); let t = ""; t.pad(9000, "y"); "#;
         // 每一圈長度加倍：22 圈是四百萬份
         let twice = "let f = || 1; for i in 0..22 { let g = f; let h = f; f = || [g, h]; } let a = [f]; let m = #{ a: f }; ";
@@ -1620,11 +1794,147 @@ mod tests {
             let (r, n) = peak(&t, &s);
             assert!(r.as_ref().is_err_and(|e| !e.contains("Syntax")) && n < 100 << 20, "{s}: {n} {r:?}");
         }
-        // 這些做得完，但不能把函式帶著的資料也寫出來，元件裡太長的內容則當作沒有
+        // 這些做得完，但不能把函式帶著的資料也寫出來，元件裡太長的內容則只取前面
         for s in [format!("{twice}m.to_json();"), format!("{twice}message(a);"), format!(r#"{key}show_panel("a", [heading(m), label([m])]);"#)] {
             let (r, n) = peak(&t, &s);
             assert!(r.is_ok() && n < 100 << 20, "{s}: {n} {r:?}");
         }
+    }
+
+    /// 在另一條執行緒跑，最多等 60 秒；None = 停不下來
+    fn within(src: &str, limit: Duration, most: u64, stop: Arc<AtomicBool>) -> Option<Result<Plan, String>> {
+        let (tx, rx) = mpsc::channel();
+        let src = src.to_owned();
+        let ok = thread(move || {
+            LIMIT.set(Some(limit));
+            MOST.set(most);
+            let mut perms = Perms::default();
+            Perm::ALL.into_iter().for_each(|p| perms.add(p));
+            let _ = tx.send(run(&src, Job { id: "t".into(), perms, stop, ..Job::default() }, |_| {}));
+        });
+        assert!(ok);
+        rx.recv_timeout(Duration::from_secs(60)).ok()
+    }
+
+    #[test]
+    fn array_functions_can_be_stopped() {
+        let words = tr!("執行太久或用太多記憶體，已經停止");
+        let nested = "fn g() { let b = []; b.pad(30000, 1); b.for_each(|| 1); } let a = []; a.pad(30000, 1); a.for_each(|| g());";
+        let sort = "let a = []; a.pad(3000, 1); let i = 0; a.sort_by(|x, y| { let b = []; b.pad(3000, 1); b.sort_by(|p, q| { let c = []; c.pad(3000, 1); c.sort_by(|r, s| 0); 0 }); 0 });";
+        let dedup = "let a = []; a.pad(3000, 1); a.dedup(|x, y| { let b = []; b.pad(3000, 1); b.dedup(|p, q| { let d = []; d.pad(3000, 1); d.dedup(|r, s| false); false }); false });";
+        // 錯誤被吞掉之後，也不能當作正常做完
+        for s in [nested, sort, dedup] {
+            let r = within(s, Duration::from_millis(500), MAX_OPERATIONS, Arc::default());
+            assert!(r.as_ref().is_some_and(|r| r.as_ref().is_err_and(|e| e.contains(words))), "{s}: {r:?}");
+        }
+        // 時間還很多，但運算次數到了
+        let r = within(nested, Duration::from_secs(600), 1_000_000, Arc::default());
+        assert!(r.is_some_and(|r| r.is_err_and(|e| e.contains(words))));
+        // 使用者停用
+        let stop = Arc::<AtomicBool>::default();
+        let s = stop.clone();
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(300));
+            s.store(true, Relaxed);
+        });
+        // 只有停用才能讓它在等待的時間裡結束
+        assert!(within(nested, Duration::from_secs(600), u64::MAX, stop).is_some_and(|r| r.is_err()));
+    }
+
+    #[test]
+    fn many_long_values_are_added_up_while_reading() {
+        let t = Tmp::new("many");
+        LIMIT.set(Some(TIME_LIMIT * 20));
+        // 每一項寫成文字，連帶著的資料都寫出來的話是 4 MB
+        let big = r#"let f = || 1; for i in 0..16 { let g = f; let h = f; f = || [g, h]; } let a = []; a.pad(45000, [f]); let m = #{}; for i in 0..8000 { m["h" + i] = [f]; } "#;
+        for (s, why) in [
+            (r#"let b = []; b.pad(99000, f); run("notepad", b);"#, tr!("程式參數太長")), (r#"http_get("https://example.com/", m);"#, tr!("連網的標頭太長")),
+            (r#"http_post("https://example.com/", "", m);"#, tr!("連網的標頭太長")),
+        ] {
+            let (r, n) = peak(&t, &format!("{big}{s}"));
+            assert!(r.as_ref().is_err_and(|e| e.contains(why)) && n < 100 << 20, "{s}: {n} {:?}", r.err());
+        }
+        let (r, n) = peak(&t, &format!(r#"{big}run("notepad", a);"#));
+        assert!(r.is_ok() && n < 100 << 20, "{n}");
+        // 一般長度的不受影響
+        let p = t.go(&[Perm::Run], r#"run("notepad", ["a b", 1, 2.5, 'c', ["d"], ""]);"#).unwrap();
+        assert_eq!(p.steps, [Step::Run("notepad".into(), ["a b", "1", "2.5", "c", "[\"d\"]", ""].map(String::from).to_vec())]);
+    }
+
+    #[test]
+    fn table_cells_are_cut_early() {
+        let chain = "let f = || 1; for i in 0..50000 { let g = f; f = || g; } let r = []; r.pad(20, [f]); let rows = []; rows.pad(1500, r);";
+        let r = within(&format!(r#"{chain} show_panel("a", [table(["x"], rows)]);"#), TIME_LIMIT * 4, MAX_OPERATIONS, Arc::default());
+        assert!(r.as_ref().is_some_and(|r| r.is_ok()), "{r:?}");
+    }
+
+    #[test]
+    fn pictures_and_plans_have_their_own_room() {
+        let t = Tmp::new("room");
+        LIMIT.set(Some(TIME_LIMIT * 20));
+        let img = ColorImage::filled([8, 4], eframe::egui::Color32::RED);
+        std::fs::write(t.0.join("in").join("p.png"), image_edit::encode(&img, None).unwrap()).unwrap();
+        // 三張 128 MB 的圖片，超過變數的上限；放掉的可以再用
+        let src = r#"
+            let i = image_open("p.png");
+            let a = []; for n in 0..3 { a.push(i.resize(8000, 4000)); }
+            a.clear();
+            for n in 0..6 { let b = i.resize(8000, 4000); b = b.crop(0, 0, 4000, 4000).rotate(90); }
+            write_bytes("q.jpg", to_jpeg(i, 80));
+        "#;
+        let (r, n) = peak(&t, src);
+        assert!(r.is_ok(), "{n} {r:?}");
+        // 要寫的文字不佔變數的額度
+        let src = r#"let s = "x"; s.pad(4000000, "x"); for i in 0..66 { write_text("n" + i, s); }"#;
+        assert_eq!(t.go(&[Perm::Write], src).unwrap().steps.len(), 66);
+        // 放進計畫卻失敗的，不能變成多出來的額度
+        let src = r#"let s = "x"; s.pad(4000000, "x"); for i in 0..200 { try { write_bytes("n" + i, data(s)); } catch { } } throw "";"#;
+        let begin = USED.get();
+        let (r, _) = peak(&t, src);
+        // 放得進計畫的在結束時才放掉
+        assert!(r.is_err() && USED.get() - begin > -(MAX_PLANNED as isize + (8 << 20)), "{}", USED.get() - begin);
+        // 已經交給介面的不佔變數的額度
+        let views = |n: usize| format!(r#"let s = "x"; s.pad(20000, "x"); let a = []; a.pad(190, s); for i in 0..{n} {{ show_panel("a", a); }}"#);
+        assert!(t.go(&[Perm::Ui], &views(60)).is_ok());
+    }
+
+    #[test]
+    fn memory_is_counted_right() {
+        let begin = USED.get();
+        // 沒要到的不算
+        let mut v = vec![0u8; 100];
+        assert!(v.try_reserve_exact(1 << 60).is_err() && Vec::<u8>::new().try_reserve_exact(1 << 60).is_err());
+        drop(v);
+        assert_eq!(USED.get(), begin);
+        // 別的執行緒給的放掉後不能變負的
+        let r = std::thread::spawn(|| http::Reply { status: 200, kind: String::new(), body: vec![1; 10 << 20] }).join().unwrap();
+        let before = USED.get();
+        let r = adopt(r);
+        assert!((10 << 20..11 << 20).contains(&(USED.get() - before)));
+        drop(r);
+        assert!((USED.get() - before).abs() < 1000);
+    }
+
+    #[test]
+    fn too_late_for_anything() {
+        let t = Tmp::new("late");
+        LIMIT.set(Some(Duration::ZERO));
+        for s in [r#"data("x");"#, r#"run("a", ["b"]);"#] {
+            assert!(t.go(&[Perm::Run], s).is_err(), "{s}");
+        }
+        LIMIT.set(None);
+        // 開不了執行緒要說出來
+        assert!(!start(&[1 << 60, 1 << 59], || {}));
+        // 介面看得到時限，等使用者的時候沒有
+        let job = Job { id: "t".into(), ..Job::default() };
+        let due = job.due.clone();
+        let seen = Rc::new(Cell::new(false));
+        let (d, s) = (due.clone(), seen.clone());
+        run(r#"ask("a", []);"#, job, move |x| {
+            s.set(d.lock().unwrap().is_none());
+            drop(x);
+        }).unwrap();
+        assert!(seen.get() && due.lock().unwrap().is_some());
     }
 
     #[test]
@@ -1651,23 +1961,29 @@ mod tests {
     #[test]
     fn chained_closures_do_not_crash() {
         let t = Tmp::new("chain");
-        // 用滿記憶體上限的深度，放掉時也撐得住
+        // 用滿記憶體上限的深度，放掉時也撐得住；用最小的那種堆疊
+        let deep: String = (0..32).map(|i| format!("a{i}: ")).fold("f".into(), |s, k| format!("#{{ {k}{s} }}"));
+        let deep = format!("let f = || 1; loop {{ let g = {deep}; f = || g; }}");
         for src in [
             "let f = || 1; loop { let g = f; f = || g; }",
             "let f = || 1; loop { let g = [[[[[[f]]]]]]; f = || g; }",
+            "let f = || 1; loop { let g = [[[[[[[[[[[[[[[[f]]]]]]]]]]]]]]]]; let h = [[[[[[[[[[[[[[[[g]]]]]]]]]]]]]]]]; f = || h; }",
+            &deep,
             "let f = || 1; loop { let g = #{ a: #{ a: #{ a: #{ a: f } } } }; f = || g; }",
         ] {
             let (tx, rx) = mpsc::channel();
-            let dir = t.0.join("in");
-            thread(move || {
-                let r = run(src, Job { id: "t".into(), folder: Some(dir), ..Job::default() }, |_| {});
+            let (dir, text) = (t.0.join("in"), src.to_owned());
+            let ok = start(&STACKS[3..], move || {
+                LIMIT.set(Some(TIME_LIMIT * 10));
+                let r = run(&text, Job { id: "t".into(), folder: Some(dir), ..Job::default() }, |_| {});
                 tx.send(r.is_err()).unwrap();
             });
-            assert!(rx.recv_timeout(TIME_LIMIT * 10).unwrap(), "{src}");
+            assert!(ok);
+            assert_eq!(rx.recv_timeout(TIME_LIMIT * 20), Ok(true), "{src}");
         }
         // 上限一到，最深的資料（一層層放進陣列、函式或對應表）放掉時需要的堆疊要夠
         let (tx, rx) = mpsc::channel();
-        thread(move || {
+        let ok = start(&STACKS[3..], move || {
             let full = too_much();
             let mut n = 0;
             let mut d = Dynamic::ONE;
@@ -1678,7 +1994,7 @@ mod tests {
             drop(d);
             tx.send(n).unwrap();
         });
-        assert!(rx.recv_timeout(TIME_LIMIT * 20).unwrap() > 500_000);
+        assert!(ok && rx.recv_timeout(TIME_LIMIT * 20).unwrap() > 300_000);
         let t = Tmp::new("normal");
         let src = "let n = 2; let add = |x| x + n; let twice = |x| add.call(add.call(x)); message([1, 2].map(twice));";
         assert_eq!(t.go(&[], src).unwrap().messages, ["[5, 6]"]);
@@ -1784,12 +2100,13 @@ mod tests {
         // 這種資料放掉時是一層層遞迴的；一般 2 MB 的堆疊大約兩萬層就溢位，整個程式跟著結束
         let (tx, rx) = mpsc::channel();
         let done = tx.clone();
-        thread(move || {
+        let ok = thread(move || {
             let mut d = Dynamic::ONE;
             (0..100_000).for_each(|_| d = vec![std::mem::take(&mut d)].into());
             drop(d);
             done.send(()).unwrap();
         });
+        assert!(ok);
         rx.recv_timeout(TIME_LIMIT * 10).unwrap();
         // 不同寫法在時限內能疊多深都要撐得住
         let t = Tmp::new("deep");
@@ -1800,10 +2117,11 @@ mod tests {
             "let a = #{ x: 1 }; loop { let b = #{ x: a.remove(\"x\") }; a.x = b; }",
         ] {
             let (tx, dir) = (tx.clone(), t.0.join("in"));
-            thread(move || {
+            let ok = thread(move || {
                 let _ = run(src, Job { id: "t".into(), folder: Some(dir), ..Job::default() }, |_| {});
                 tx.send(()).unwrap();
             });
+            assert!(ok);
             rx.recv_timeout(TIME_LIMIT * 10).unwrap();
         }
     }
@@ -1816,9 +2134,8 @@ mod tests {
             r#"fn f(s, i) { let t = s + i; || t } let s = "x"; s.pad(4000000, "x"); let v = []; let i = 0; loop { v.push(f(s, i)); i += 1; }"#,
             r#"let f = Fn("x"); for i in 0..28 { f = Fn("x").curry(f).curry(f); }"#,
         ] {
-            let before = memory();
-            assert!(t.go(&[], s).is_err(), "{s}");
-            assert!(memory().saturating_sub(before) < 1 << 30, "{s}");
+            let (r, n) = peak(&t, s);
+            assert!(r.is_err() && n < 300 << 20, "{s}: {n}");
         }
         // 介面一次給太多內容
         let s = r#"let s = "x"; s.pad(4000000, "x"); let a = []; for i in 0..500 { a.push(#{ label: "", value: s }); } show_panel("a", [list_box(a, "f")]);"#;
@@ -1828,6 +2145,7 @@ mod tests {
     #[test]
     fn plans_have_a_size() {
         let t = Tmp::new("size");
+        LIMIT.set(Some(TIME_LIMIT * 40));
         let long = |n: usize| format!(r#"let s = "x"; s.pad({n}, "x"); "#);
         assert!(t.go(&Perm::ALL, &(long(300) + r#"rename("a.txt", s);"#)).is_err());
         assert!(t.go(&Perm::ALL, &(long(40_000) + r#"exists(s);"#)).is_err());

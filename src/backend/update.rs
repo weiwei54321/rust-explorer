@@ -16,7 +16,9 @@ use eframe::egui::Context;
 use serde_json::Value;
 use windows::Win32::Foundation::CloseHandle;
 use windows::Win32::Storage::FileSystem::FILE_FLAG_DELETE_ON_CLOSE;
+use windows::Win32::System::Registry::{HKEY_CURRENT_USER, REG_SZ, RRF_RT_REG_SZ, RegGetValueW, RegSetKeyValueW};
 use windows::Win32::System::Threading::{OpenProcess, PROCESS_SYNCHRONIZE, WaitForSingleObject};
+use windows::core::{HSTRING, PCWSTR};
 
 use super::hash::{self, Algorithm, Hasher};
 use super::http;
@@ -344,6 +346,12 @@ fn original(p: &Path) -> Option<PathBuf> {
     ok.then(|| p.with_file_name(format!("{stem}.exe")))
 }
 
+/// 平常執行的程式檔；現在跑的可能是換下來的舊程式
+pub fn own_exe() -> Option<PathBuf> {
+    let p = std::env::current_exe().ok()?;
+    Some(original(&p).unwrap_or(p))
+}
+
 /// 上次換到一半就中斷，使用者改點舊程式：把原本的程式檔放回去
 fn rescue(running: &Path, exe: &Path) {
     if exe.exists() {
@@ -380,6 +388,33 @@ fn clean(exe: &Path) {
             let _ = fs::remove_file(f);
         }
     }
+}
+
+/// 安裝檔（installer/RustExplorer.nsi）留下的解除安裝紀錄
+const UNINSTALL: &str = r"Software\Microsoft\Windows\CurrentVersion\Uninstall\RustExplorer";
+
+/// 用安裝檔裝的程式自己更新後，「設定 → 應用程式」裡的版本也要跟著改。
+/// 沒有紀錄，或紀錄是另一個資料夾的那一份時，什麼都不做。
+fn record_version(key: &str, exe: &Path, version: Version) {
+    let key = HSTRING::from(key);
+    let read = |name: &str| {
+        let mut buf = [0u16; 1024];
+        let mut size = size_of_val(&buf) as u32;
+        let out = Some(buf.as_mut_ptr().cast());
+        let r = unsafe { RegGetValueW(HKEY_CURRENT_USER, &key, &HSTRING::from(name), RRF_RT_REG_SZ, None, out, Some(&mut size)) };
+        r.ok().ok()?;
+        Some(String::from_utf16_lossy(&buf[..buf.iter().position(|&c| c == 0)?]))
+    };
+    let here = read("InstallLocation").is_some_and(|d| d.trim_end_matches('\\').to_lowercase() == folder(exe).to_lowercase());
+    let now = version.to_string();
+    if !here || read("DisplayVersion").as_deref() == Some(&now) {
+        return;
+    }
+    let text: Vec<u16> = now.encode_utf16().chain([0]).collect();
+    let name = HSTRING::from("DisplayVersion");
+    let _ = unsafe {
+        RegSetKeyValueW(HKEY_CURRENT_USER, &key, PCWSTR(name.as_ptr()), REG_SZ.0, Some(text.as_ptr().cast()), (text.len() * 2) as u32)
+    };
 }
 
 struct Install<'a> {
@@ -591,6 +626,10 @@ impl Updater {
             let exe = exe.clone();
             std::thread::spawn(move || {
                 rescue(&running, &exe);
+                // 執行換下來的舊檔時，版本不是安裝的那一版
+                if running == exe {
+                    record_version(UNINSTALL, &exe, Version::running());
+                }
                 // 等新版真的跑起來了才刪掉舊版
                 std::thread::sleep(Duration::from_secs(10));
                 clean(&exe);
@@ -866,8 +905,42 @@ mod tests {
         assert_eq!(got(&["a.zip", "other.exe", "Explorer.exe"]).as_deref(), Some("Explorer.exe"));
         assert_eq!(got(&["RustExplorer.exe", "RustExplorer-setup.exe", "a.zip"]).as_deref(), Some("RustExplorer.exe"));
         assert_eq!(got(&["RustExplorer-x86_64.zip", "RustExplorer-arm64.zip", "notes.txt"]).as_deref(), Some("RustExplorer-x86_64.zip"));
+        // 安裝檔不能拿來換掉程式
+        assert_eq!(got(&["RustExplorer-1.2.0-setup.exe", "explorer.exe"]).as_deref(), Some("explorer.exe"));
+        assert_eq!(got(&["RustExplorer-1.2.0-setup.exe"]), None);
+        assert_eq!(got(&["RustExplorer-Installer.exe", "Install.zip"]), None);
         assert_eq!(got(&["a.exe", "b.exe"]), None);
         assert_eq!(got(&["notes.txt"]), None);
+    }
+
+    #[test]
+    fn records_the_version_of_this_copy() {
+        use windows::Win32::System::Registry::RegDeleteTreeW;
+        let key = format!(r"Software\RustExplorerTest-{}", std::process::id());
+        let (k, n) = (HSTRING::from(&key), 64);
+        let set = |name: &str, v: &str| {
+            let t: Vec<u16> = v.encode_utf16().chain([0]).collect();
+            let r = unsafe {
+                RegSetKeyValueW(HKEY_CURRENT_USER, &k, &HSTRING::from(name), REG_SZ.0, Some(t.as_ptr().cast()), (t.len() * 2) as u32)
+            };
+            r.ok().unwrap();
+        };
+        let get = || {
+            let mut b = [0u16; 64];
+            let mut size = n * 2;
+            let name = HSTRING::from("DisplayVersion");
+            unsafe { RegGetValueW(HKEY_CURRENT_USER, &k, &name, RRF_RT_REG_SZ, None, Some(b.as_mut_ptr().cast()), Some(&mut size)) }.ok().ok()?;
+            Some(String::from_utf16_lossy(&b[..size as usize / 2 - 1]))
+        };
+        record_version(&key, Path::new(r"C:\中文 App\explorer.exe"), v("1.3.0"));
+        assert_eq!(get(), None);
+        set("InstallLocation", r"c:\中文 app");
+        set("DisplayVersion", "1.2.0");
+        record_version(&key, Path::new(r"C:\other\explorer.exe"), v("1.3.0"));
+        assert_eq!(get().as_deref(), Some("1.2.0"));
+        record_version(&key, Path::new(r"C:\中文 App\explorer.exe"), v("1.3.0"));
+        assert_eq!(get().as_deref(), Some("1.3.0"));
+        let _ = unsafe { RegDeleteTreeW(HKEY_CURRENT_USER, &k) };
     }
 
     /// 附件的網址必須在這個專案底下，大小要合理

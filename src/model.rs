@@ -517,6 +517,10 @@ pub enum Action {
     // 設定
     OpenSettings,
     Update(crate::backend::update::Ask),
+    /// 取代或還原 Windows 檔案總管
+    Takeover(crate::backend::takeover::Ask),
+    /// 打開設定的「進階」頁
+    OpenAdvanced,
     /// 開系統的檔案對話框，選好後變成 `Picked`
     Pick(Pick),
     Picked(Pick, PathBuf),
@@ -590,6 +594,7 @@ pub struct AppState {
     pub host: Host,
     pub backdrop: crate::ui::backdrop::Backdrop,
     pub update: crate::backend::update::Updater,
+    pub takeover: crate::backend::takeover::Takeover,
 }
 
 impl AppState {

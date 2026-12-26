@@ -171,6 +171,16 @@ unsafe extern "system" fn frame_proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM, 
                     return LRESULT(HTMAXBUTTON as isize);
                 }
             }
+            // 畫好第一個畫面後 eframe 會再顯示一次視窗，那次不可搶走焦點
+            WM_WINDOWPOSCHANGING if QUIET.load(Ordering::Relaxed) => {
+                (*(lp.0 as *mut WINDOWPOS)).flags |= SWP_NOACTIVATE | SWP_NOZORDER;
+            }
+            WM_QUERYOPEN => {
+                QUIET.store(false, Ordering::Relaxed);
+                if OPEN_MAX.swap(false, Ordering::Relaxed) {
+                    _ = PostMessageW(Some(h), WM_SYSCOMMAND, WPARAM(SC_MAXIMIZE as usize), LPARAM(0));
+                }
+            }
             WM_NCMOUSEMOVE if wp.0 == ON_MAX => {
                 if max_button_state() == Hot::None {
                     let mut t = TRACKMOUSEEVENT {
@@ -317,9 +327,29 @@ pub fn placement(h: isize) -> Option<Placement> {
             let (dx, dy) = (mi.rcWork.left - mi.rcMonitor.left, mi.rcWork.top - mi.rcMonitor.top);
             _ = OffsetRect(&mut rc, dx, dy);
         }
-        let max = p.showCmd == SW_SHOWMAXIMIZED.0 as u32
+        // 還沒打開過就關閉時，也要記得原本是最大化
+        let max = OPEN_MAX.load(Ordering::Relaxed)
+            || p.showCmd == SW_SHOWMAXIMIZED.0 as u32
             || (p.showCmd == SW_SHOWMINIMIZED.0 as u32 && (p.flags & WPF_RESTORETOMAXIMIZED).0 != 0);
         Some(Placement { x: rc.left, y: rc.top, w: rc.right - rc.left, h: rc.bottom - rc.top, maximized: max })
+    }
+}
+
+/// 登入時自動啟動的視窗還沒被使用者打開過
+static QUIET: AtomicBool = AtomicBool::new(false);
+/// 第一次打開時要最大化。系統的「還原成最大化」旗標只能配合會搶焦點的顯示方式，所以自己記
+static OPEN_MAX: AtomicBool = AtomicBool::new(false);
+
+/// 最小化在工作列，不搶焦點。`max`：打開時要最大化。要在視窗第一次顯示之前呼叫。
+pub fn start_minimized(h: isize, max: bool) {
+    unsafe {
+        let mut p = WINDOWPLACEMENT { length: size_of::<WINDOWPLACEMENT>() as u32, ..Default::default() };
+        if GetWindowPlacement(hwnd(h), &mut p).is_ok() {
+            QUIET.store(true, Ordering::Relaxed);
+            p.showCmd = SW_SHOWMINNOACTIVE.0 as u32;
+            OPEN_MAX.store(max, Ordering::Relaxed);
+            _ = SetWindowPlacement(hwnd(h), &p);
+        }
     }
 }
 
