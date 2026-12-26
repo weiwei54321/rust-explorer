@@ -205,6 +205,8 @@ pub struct Manifest {
 struct Found {
     /// 不能安裝的理由
     bad: Vec<String>,
+    /// 有寫網域但不能用；已經說過原因，不必再說沒有寫
+    bad_host: bool,
     /// 檔頭本身就用到的權限
     uses: Vec<(Perm, &'static str, usize)>,
 }
@@ -257,10 +259,13 @@ impl Manifest {
                 }
                 "host" => {
                     for h in v.split([' ', ',']).filter(|s| !s.is_empty()).map(str::to_ascii_lowercase) {
-                        if m.hosts.len() < 20 && http::good_host(&h) {
-                            m.hosts.push(h);
+                        // 從瀏覽器複製的常帶著開頭；只連得到 https，去掉意思不變
+                        let host = h.strip_prefix("https://").map_or(&*h, |r| r.strip_suffix('/').unwrap_or(r));
+                        if m.hosts.len() < 20 && http::good_host(host) {
+                            m.hosts.push(host.to_owned());
                         } else {
-                            found.bad.push(trf!("第 {} 行的網域「{}」不能使用", n + 1, clean(&h, 80)));
+                            found.bad_host = true;
+                            found.bad.push(trf!("第 {} 行的網域「{}」不能使用。只寫網域，例如 api.example.com", n + 1, clean(&h, 80)));
                         }
                     }
                 }
@@ -575,7 +580,7 @@ pub fn inspect(src: &str) -> Report {
 
     // 檢查總有看不出來的寫法，所以以宣告的為準；沒宣告的執行時一定會被擋下
     let used = |p| manifest.perms.has(p) || w.uses.contains_key(&p);
-    if used(Perm::Network) && manifest.hosts.is_empty() {
+    if used(Perm::Network) && manifest.hosts.is_empty() && !found.bad_host {
         blocked.push(tr!("會連上網路，卻沒有寫明連到哪些網域（// @host）").to_owned());
     }
     if !used(Perm::Network) && !manifest.hosts.is_empty() {
@@ -1244,8 +1249,12 @@ mod tests {
         assert_eq!((ok.risk, ok.manifest.hosts.len(), ok.manifest.can_leak()), (Risk::Medium, 2, false));
         let leak = with("network read", "// @host api.example.com", r#"http_post("https://api.example.com/", read_text("a"), #{});"#);
         assert!(leak.risk == Risk::High && leak.manifest.can_leak());
-        for h in ["localhost", "127.0.0.1", "*", "*.com", "a.local", "example.com/x"] {
-            assert!(!with("network", &format!("// @host {h}"), get).blocked.is_empty(), "{h}");
+        for h in ["localhost", "127.0.0.1", "*", "*.com", "a.local", "example.com/x", "http://a.com", "https://a.com/x", "https://", "https://u@a.com", "https://a.com:8443"] {
+            assert_eq!(with("network", &format!("// @host {h}"), get).blocked.len(), 1, "{h}");
+        }
+        for h in ["https://api.example.com", "HTTPS://API.example.com/"] {
+            let r = with("network", &format!("// @host {h}"), get);
+            assert!(r.blocked.is_empty() && r.manifest.hosts == ["api.example.com"], "{h} {:?}", r.blocked);
         }
     }
 

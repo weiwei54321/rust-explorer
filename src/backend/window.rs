@@ -10,12 +10,16 @@ use windows::Win32::Graphics::Gdi::*;
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Registry::{HKEY_CURRENT_USER, RRF_RT_REG_DWORD, RegGetValueW};
 use windows::Win32::UI::Controls::WM_MOUSELEAVE;
+use windows::Win32::UI::HiDpi::GetDpiForWindow;
 use windows::Win32::UI::Input::KeyboardAndMouse::{TME_LEAVE, TME_NONCLIENT, TRACKMOUSEEVENT, TrackMouseEvent};
 use windows::Win32::UI::Shell::*;
 use windows::Win32::UI::WindowsAndMessaging::*;
 use windows::core::{PCSTR, PCWSTR, w};
 
 use super::listing::lock;
+
+/// 視窗最小的大小（100% 縮放時的像素）
+pub const MIN_SIZE: (i32, i32) = (520, 360);
 
 static CTX: OnceLock<Context> = OnceLock::new();
 /// 最大化按鈕在工作區中的位置（像素）
@@ -172,15 +176,18 @@ unsafe extern "system" fn frame_proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM, 
                 }
             }
             // 畫好第一個畫面後 eframe 會再顯示一次視窗，那次不可搶走焦點
-            WM_WINDOWPOSCHANGING if QUIET.load(Ordering::Relaxed) => {
-                (*(lp.0 as *mut WINDOWPOS)).flags |= SWP_NOACTIVATE | SWP_NOZORDER;
-            }
-            WM_QUERYOPEN => {
-                QUIET.store(false, Ordering::Relaxed);
-                if OPEN_MAX.swap(false, Ordering::Relaxed) {
-                    _ = PostMessageW(Some(h), WM_SYSCOMMAND, WPARAM(SC_MAXIMIZE as usize), LPARAM(0));
+            WM_WINDOWPOSCHANGING => {
+                let p = &mut *(lp.0 as *mut WINDOWPOS);
+                if QUIET.load(Ordering::Relaxed) {
+                    p.flags |= SWP_NOACTIVATE | SWP_NOZORDER;
+                }
+                // winit 只在拖曳邊框時限制大小；貼齊或其他程式直接改的也要擋，不然會縮到不能用
+                if !p.flags.contains(SWP_NOSIZE) && p.x > -30_000 && !IsIconic(h).as_bool() {
+                    let min = |v: i32| v * GetDpiForWindow(h).max(96) as i32 / 96;
+                    (p.cx, p.cy) = (p.cx.max(min(MIN_SIZE.0)), p.cy.max(min(MIN_SIZE.1)));
                 }
             }
+            WM_QUERYOPEN => QUIET.store(false, Ordering::Relaxed),
             WM_NCMOUSEMOVE if wp.0 == ON_MAX => {
                 if max_button_state() == Hot::None {
                     let mut t = TRACKMOUSEEVENT {
@@ -226,6 +233,16 @@ unsafe extern "system" fn frame_proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM, 
         }
         let r = DefSubclassProc(h, msg, wp, lp);
         match msg {
+            // 要等真的還原了才能最大化；還在最小化時就做，系統會把最小化的 237×39 當成還原後的大小
+            WM_WINDOWPOSCHANGED
+                if !QUIET.load(Ordering::Relaxed)
+                    && OPEN_MAX.load(Ordering::Relaxed)
+                    && !IsIconic(h).as_bool()
+                    && IsWindowVisible(h).as_bool() =>
+            {
+                OPEN_MAX.store(false, Ordering::Relaxed);
+                _ = PostMessageW(Some(h), WM_SYSCOMMAND, WPARAM(SC_MAXIMIZE as usize), LPARAM(0));
+            }
             WM_NCCALCSIZE if wp.0 != 0 && IsZoomed(h).as_bool() => {
                 let rc = &mut (*(lp.0 as *mut NCCALCSIZE_PARAMS)).rgrc[0];
                 leave_room_for_taskbar(rc);
@@ -283,8 +300,14 @@ impl Placement {
     pub fn parse(s: &str) -> Option<Self> {
         let v: Vec<i32> = s.split(',').map(|p| p.trim().parse().ok()).collect::<Option<_>>()?;
         let [x, y, w, h, max] = v[..] else { return None };
-        let sane = (200..20_000).contains(&w) && (150..20_000).contains(&h) && x.abs() < 100_000 && y.abs() < 100_000;
-        sane.then_some(Placement { x, y, w, h, maximized: max != 0 })
+        Some(Placement { x, y, w, h, maximized: max != 0 }).filter(Placement::sane)
+    }
+    /// 視窗最小是 520×360；更小的，或位置在 -32000 的，是最小化時的外框，不能拿來用
+    fn sane(&self) -> bool {
+        (400..20_000).contains(&self.w)
+            && (300..20_000).contains(&self.h)
+            && (-30_000..30_000).contains(&self.x)
+            && (-30_000..30_000).contains(&self.y)
     }
     pub fn to_text(self) -> String {
         format!("{},{},{},{},{}", self.x, self.y, self.w, self.h, i32::from(self.maximized))
@@ -316,6 +339,7 @@ impl Placement {
     }
 }
 
+/// None = 問不到，或問到的不是正常的大小；呼叫端保留上次記住的
 pub fn placement(h: isize) -> Option<Placement> {
     unsafe {
         let mut p = WINDOWPLACEMENT { length: size_of::<WINDOWPLACEMENT>() as u32, ..Default::default() };
@@ -331,7 +355,8 @@ pub fn placement(h: isize) -> Option<Placement> {
         let max = OPEN_MAX.load(Ordering::Relaxed)
             || p.showCmd == SW_SHOWMAXIMIZED.0 as u32
             || (p.showCmd == SW_SHOWMINIMIZED.0 as u32 && (p.flags & WPF_RESTORETOMAXIMIZED).0 != 0);
-        Some(Placement { x: rc.left, y: rc.top, w: rc.right - rc.left, h: rc.bottom - rc.top, maximized: max })
+        let p = Placement { x: rc.left, y: rc.top, w: rc.right - rc.left, h: rc.bottom - rc.top, maximized: max };
+        Some(p).filter(Placement::sane)
     }
 }
 
@@ -398,7 +423,7 @@ mod tests {
     fn placement_text() {
         let p = Placement { x: -1920, y: 10, w: 1280, h: 800, maximized: true };
         assert_eq!(Placement::parse(&p.to_text()), Some(p));
-        for bad in ["", "1,2,3", "0,0,5,5,0", "0,0,1280,800,x", "9999999,0,1280,800,0"] {
+        for bad in ["", "1,2,3", "0,0,5,5,0", "0,0,1280,800,x", "9999999,0,1280,800,0", "1492,0,158,540,0", "-32000,-32000,237,39,1"] {
             assert_eq!(Placement::parse(bad), None, "{bad}");
         }
         assert!(!Placement { x: -60_000, y: 0, w: 800, h: 600, maximized: false }.visible());

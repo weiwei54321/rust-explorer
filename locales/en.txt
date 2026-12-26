@@ -37,7 +37,7 @@
 選取的項目改變時	When the selection changes
 每 {} 分鐘	Interval in minutes: {}
 要求了不認得的權限「{}」	Asks for an unknown permission: “{}”
-第 {} 行的網域「{}」不能使用	The domain on line {}, “{}”, can't be used
+第 {} 行的網域「{}」不能使用。只寫網域，例如 api.example.com	The domain on line {}, “{}”, can't be used. Write only the domain, such as api.example.com
 第 {} 行的按鈕寫法不對	The button on line {} isn't written correctly
 第 {} 行的自動執行時機「{}」看不懂	Can't understand the automatic run time on line {}, “{}”
 檔頭沒有寫名稱（// @name）	The header has no name (// @name)

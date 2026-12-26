@@ -986,6 +986,8 @@ const MIN_GAP: Duration = Duration::from_secs(1);
 
 enum WatchMsg {
     Event,
+    /// 被監看的資料夾本身不見了；就算馬上又建了一個同名的，也要重新監看
+    Gone,
     Stop,
 }
 
@@ -1042,9 +1044,10 @@ fn watch_loop(dir: &Path, tx: &Sender<WatchMsg>, rx: &Receiver<WatchMsg>, report
     let mut last: Option<Instant> = None;
     loop {
         let handler = {
-            let tx = tx.clone();
-            move |_: notify::Result<notify::Event>| {
-                let _ = tx.send(WatchMsg::Event);
+            let (tx, dir) = (tx.clone(), dir.to_path_buf());
+            move |e: notify::Result<notify::Event>| {
+                let gone = e.is_ok_and(|e| e.kind.is_remove() && e.paths.contains(&dir));
+                let _ = tx.send(if gone { WatchMsg::Gone } else { WatchMsg::Event });
             }
         };
         let watcher = notify::recommended_watcher(handler)
@@ -1054,10 +1057,10 @@ fn watch_loop(dir: &Path, tx: &Sender<WatchMsg>, rx: &Receiver<WatchMsg>, report
             return;
         }
         while watcher.is_ok() {
-            match rx.recv() {
-                Ok(WatchMsg::Event) => {}
+            let mut gone = match rx.recv() {
+                Ok(m @ (WatchMsg::Event | WatchMsg::Gone)) => matches!(m, WatchMsg::Gone),
                 Ok(WatchMsg::Stop) | Err(_) => return,
-            }
+            };
             // 等到安靜 250ms；一直安靜不下來就到期限為止，兩次回報至少間隔 1 秒
             let first = Instant::now();
             let earliest = last.map_or(first, |l| l + MIN_GAP);
@@ -1067,14 +1070,17 @@ fn watch_loop(dir: &Path, tx: &Sender<WatchMsg>, rx: &Receiver<WatchMsg>, report
             while Instant::now() < deadline {
                 let until = quiet.max(earliest).min(deadline);
                 match rx.recv_timeout(until.saturating_duration_since(Instant::now())) {
-                    Ok(WatchMsg::Event) => quiet = Instant::now() + QUIET,
+                    Ok(m @ (WatchMsg::Event | WatchMsg::Gone)) => {
+                        gone |= matches!(m, WatchMsg::Gone);
+                        quiet = Instant::now() + QUIET;
+                    }
                     Ok(WatchMsg::Stop) | Err(RecvTimeoutError::Disconnected) => return,
                     Err(RecvTimeoutError::Timeout) => break,
                 }
             }
             last = Some(Instant::now());
             report();
-            if !dir.is_dir() {
+            if gone || !dir.is_dir() {
                 break;
             }
         }
@@ -1082,7 +1088,7 @@ fn watch_loop(dir: &Path, tx: &Sender<WatchMsg>, rx: &Receiver<WatchMsg>, report
         // 資料夾被刪除（或還不存在）：偶爾看看它有沒有回來
         loop {
             match rx.recv_timeout(Duration::from_secs(2)) {
-                Ok(WatchMsg::Event) => {}
+                Ok(WatchMsg::Event | WatchMsg::Gone) => {}
                 Ok(WatchMsg::Stop) | Err(RecvTimeoutError::Disconnected) => return,
                 Err(RecvTimeoutError::Timeout) if dir.is_dir() => break,
                 Err(RecvTimeoutError::Timeout) => {}
@@ -1413,6 +1419,13 @@ mod tests {
         std::fs::create_dir(&dir).unwrap();
         assert!(until(&mut w, 5000).is_some());
         std::thread::sleep(Duration::from_millis(1200));
+        w.changed();
+        // 刪除後馬上重建也一樣
+        std::fs::remove_dir_all(&dir).unwrap();
+        while std::fs::create_dir(&dir).is_err() {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        std::thread::sleep(Duration::from_millis(4500));
         w.changed();
         std::fs::write(dir.join("b"), b"").unwrap();
         assert!(until(&mut w, 2500).is_some());

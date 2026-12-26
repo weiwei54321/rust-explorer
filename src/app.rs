@@ -55,6 +55,8 @@ enum Job {
     Picked(Pick, PathBuf),
     /// 插件的檔案動作做完了；第二個值是有沒有全部成功
     PlanDone(AfterPlan, bool),
+    /// 程式已經啟動，不用再做什麼
+    Started,
     Failed(String),
 }
 
@@ -1021,7 +1023,21 @@ impl App {
             Action::Navigate(l) => self.navigate(ctx, l),
             Action::NavigateText(s) => match places::resolve_text(&s) {
                 Some(l) => self.navigate(ctx, l),
-                None => self.toast(ctx, trf!("Windows 找不到「{}」。請檢查拼字，然後再試一次。", s.trim()), true),
+                // 不是位置就當成程式名稱，跟 Windows 一樣在目前的資料夾執行
+                None => {
+                    let dir = match &self.st.tab().location {
+                        Location::Path(p) => Some(p.clone()),
+                        Location::Zip { file, .. } => file.parent().map(Path::to_path_buf),
+                        _ => std::env::var_os("USERPROFILE").map(PathBuf::from),
+                    };
+                    self.background(ctx, move || {
+                        if ops::run_command(hwnd, &s, dir.as_deref()) {
+                            Job::Started
+                        } else {
+                            Job::Failed(trf!("Windows 找不到「{}」。請檢查拼字，然後再試一次。", s.trim()))
+                        }
+                    });
+                }
             },
             Action::Back => self.history(ctx, true),
             Action::Forward => self.history(ctx, false),
@@ -1561,6 +1577,7 @@ impl App {
             Job::DrivesChanged => self.st.places.drives_plugged(),
             Job::Picked(what, p) => self.picked(ctx, what, p),
             Job::PlanDone(p, ok) => self.after_plan(ctx, p, ok),
+            Job::Started => {}
             Job::Failed(m) => self.toast(ctx, m, true),
         }
     }

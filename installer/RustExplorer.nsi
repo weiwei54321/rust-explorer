@@ -10,7 +10,12 @@ SetCompressor /SOLID lzma
 ; makensis 會先切到這個檔案所在的資料夾
 !cd ".."
 !ifndef EXE
-  !define EXE "target/release/explorer.exe"
+  ; Windows 版的 File 指令只認得反斜線（Linux 版兩種都可以）
+  !ifdef NSIS_WIN32_MAKENSIS
+    !define EXE "target\release\explorer.exe"
+  !else
+    !define EXE "target/release/explorer.exe"
+  !endif
 !endif
 !searchparse /file "Cargo.toml" 'version = "' VERSION '"'
 ; 避免把舊的編譯結果包進新版
@@ -48,7 +53,7 @@ Var Installed ; 已經裝過時是 1
 
 !define MUI_ICON "assets/icon.ico"
 !define MUI_UNICON "assets/icon.ico"
-!define MUI_WELCOMEFINISHPAGE_BITMAP "installer/side.bmp"
+!define MUI_WELCOMEFINISHPAGE_BITMAP "installer\side.bmp"
 !define MUI_ABORTWARNING
 !define MUI_COMPONENTSPAGE_SMALLDESC
 !define MUI_LANGDLL_INFO "Language / 語言 / 语言 / 言語 / 언어"
@@ -77,7 +82,7 @@ Var Installed ; 已經裝過時是 1
 !insertmacro MUI_LANGUAGE "SimpChinese"
 !insertmacro MUI_LANGUAGE "Japanese"
 !insertmacro MUI_LANGUAGE "Korean"
-!include "installer/strings.nsh"
+!include "installer\strings.nsh"
 !insertmacro MUI_RESERVEFILE_LANGDLL
 
 VIProductVersion "${VERSION}.0"
@@ -175,20 +180,20 @@ Section "$(SecProgram)" SecProgram
   File "README.md"
   File "/oname=LICENSE.txt" "LICENSE"
   SetOutPath "$INSTDIR\docs"
-  File "docs/PLUGINS.md"
+  File "docs\PLUGINS.md"
   SetOutPath "$INSTDIR\examples\plugins"
-  File "examples/plugins/add-date.rhai"
-  File "examples/plugins/add-prefix.rhai"
-  File "examples/plugins/copy-names.rhai"
-  File "examples/plugins/folder-summary.rhai"
-  File "examples/plugins/night-look.rhai"
-  File "examples/plugins/number-files.rhai"
-  File "examples/plugins/shrink-images.rhai"
-  File "examples/plugins/sort-by-type.rhai"
-  File "examples/plugins/text-stats.rhai"
-  File "examples/plugins/tidy-new-files.rhai"
-  File "examples/plugins/trim-lines.rhai"
-  File "examples/plugins/wikipedia.rhai"
+  File "examples\plugins\add-date.rhai"
+  File "examples\plugins\add-prefix.rhai"
+  File "examples\plugins\copy-names.rhai"
+  File "examples\plugins\folder-summary.rhai"
+  File "examples\plugins\night-look.rhai"
+  File "examples\plugins\number-files.rhai"
+  File "examples\plugins\shrink-images.rhai"
+  File "examples\plugins\sort-by-type.rhai"
+  File "examples\plugins\text-stats.rhai"
+  File "examples\plugins\tidy-new-files.rhai"
+  File "examples\plugins\trim-lines.rhai"
+  File "examples\plugins\wikipedia.rhai"
   SetOutPath "$INSTDIR"
 
   WriteUninstaller "$INSTDIR\uninstall.exe"

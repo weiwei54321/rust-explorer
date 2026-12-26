@@ -18,7 +18,7 @@ use windows::Win32::System::Com::{
     CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED, COINIT_DISABLE_OLE1DDE, CoCreateInstance, CoInitializeEx,
     CoTaskMemFree, CoUninitialize, IPersistFile, STGM_READ,
 };
-use windows::Win32::System::Registry::{HKEY_CURRENT_USER, RRF_RT_REG_SZ, RegGetValueW};
+use windows::Win32::System::Registry::{HKEY, HKEY_CURRENT_USER, RRF_RT_REG_SZ, RegGetValueW};
 use windows::Win32::System::SystemServices::{SFGAO_FOLDER, SFGAO_STREAM};
 use windows::Win32::UI::Shell::{
     BHID_EnumItems, BHID_SFUIObject, CMF_NORMAL, CMINVOKECOMMANDINFO, FOLDERID_Desktop, FOLDERID_Documents,
@@ -638,11 +638,15 @@ fn pump_messages(time: Duration) {
 // ───────────── OneDrive、我的最愛 ─────────────
 
 fn registry_string(key: &str, value: &str) -> Option<String> {
+    registry_string_at(HKEY_CURRENT_USER, key, value)
+}
+
+pub(super) fn registry_string_at(root: HKEY, key: &str, value: &str) -> Option<String> {
     let mut buf = [0u16; 1024];
     let mut size = size_of_val(&buf) as u32;
     let r = unsafe {
         RegGetValueW(
-            HKEY_CURRENT_USER,
+            root,
             &HSTRING::from(key),
             &HSTRING::from(value),
             RRF_RT_REG_SZ,
@@ -1184,7 +1188,7 @@ pub fn display_name(p: &Path) -> String {
 // ───────────── 網址列文字 ─────────────
 
 /// 展開 `%NAME%`；不存在的變數原樣保留。
-fn expand_env(s: &str) -> String {
+pub(super) fn expand_env(s: &str) -> String {
     let mut out = String::new();
     let mut rest = s;
     while let Some(i) = rest.find('%') {
@@ -1272,7 +1276,7 @@ fn shell_location(text: &str) -> Option<Location> {
 }
 
 /// 換成磁碟上真正的大小寫，標題與麵包屑才會好看，路徑比較也才一致。
-fn real_case(p: &Path) -> PathBuf {
+pub(super) fn real_case(p: &Path) -> PathBuf {
     let mut out = PathBuf::new();
     for c in p.components() {
         match c {
