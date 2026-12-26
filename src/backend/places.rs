@@ -11,7 +11,7 @@ use eframe::egui::Context;
 use windows::Win32::Foundation::HWND;
 use windows::Win32::Storage::EnhancedStorage::{PKEY_DateAccessed, PKEY_Home_IsPinned, PKEY_Home_ItemFolderPathDisplay};
 use windows::Win32::Storage::FileSystem::{
-    GetDiskFreeSpaceExW, GetDriveTypeW, GetFileAttributesW, GetLogicalDrives, GetVolumeInformationW,
+    GetDiskFreeSpaceExW, GetDriveTypeW, GetFileAttributesW, GetLogicalDrives, GetLongPathNameW, GetVolumeInformationW,
     INVALID_FILE_ATTRIBUTES,
 };
 use windows::Win32::System::Com::{
@@ -62,7 +62,9 @@ pub struct TreeNode {
 }
 
 const QUICK_ACCESS: &str = "shell:::{679f85cb-0220-4080-b29b-5540cc05aab6}";
-const ON_THIS_PC: &str = "儲存在本機";
+fn on_this_pc() -> String {
+    tr!("儲存在本機").to_owned()
+}
 const RECENT_LIMIT: usize = 50;
 /// 背景工作超過這個時間視為卡住，允許重新開始
 const STUCK: Duration = Duration::from_secs(30);
@@ -176,12 +178,12 @@ impl Known {
     /// Shell 還沒回答之前先用的名稱
     fn label(self) -> &'static str {
         match self {
-            Known::Desktop => "桌面",
-            Known::Downloads => "下載",
-            Known::Documents => "文件",
-            Known::Pictures => "圖片",
-            Known::Music => "音樂",
-            Known::Videos => "影片",
+            Known::Desktop => tr!("桌面"),
+            Known::Downloads => tr!("下載"),
+            Known::Documents => tr!("文件"),
+            Known::Pictures => tr!("圖片"),
+            Known::Music => tr!("音樂"),
+            Known::Videos => tr!("影片"),
             Known::Profile | Known::Recent => "",
         }
     }
@@ -246,10 +248,37 @@ fn drive_type(letter: char) -> u32 {
 /// 磁碟根目錄、使用者資料夾與已知資料夾：從我們的介面不該被剪下、刪除或改名
 pub fn is_protected(p: &Path) -> bool {
     use Known::*;
-    p.parent().is_none()
+    let p = one_form(p);
+    Path::new(&p).parent().is_none()
         || [Desktop, Downloads, Documents, Pictures, Music, Videos, Profile]
             .into_iter()
-            .any(|k| known_folder(k).is_some_and(|d| d == p))
+            .any(|k| known_folder(k).is_some_and(|d| one_form(&d) == p))
+}
+
+/// 同一個位置的不同寫法變成同一種：大小寫、`\\?\` 前綴、結尾的點與空白、短檔名。
+fn one_form(p: &Path) -> String {
+    sure_form(p).unwrap_or_else(|| tidy(p))
+}
+
+/// 同上，但有可能是短檔名而又查不出來時回傳 None。
+pub(super) fn sure_form(p: &Path) -> Option<String> {
+    let s = tidy(p);
+    if !s.contains('~') {
+        return Some(s);
+    }
+    // 短檔名要問磁碟才知道；網路上的不問，免得離線時卡住
+    if is_remote(Path::new(&s)) {
+        return None;
+    }
+    let (from, mut buf) = (HSTRING::from(s.as_str()), [0u16; 1024]);
+    let n = unsafe { GetLongPathNameW(&from, Some(&mut buf)) } as usize;
+    (n > 0 && n <= buf.len()).then(|| tidy(Path::new(&String::from_utf16_lossy(&buf[..n]))))
+}
+
+fn tidy(p: &Path) -> String {
+    // Windows 會忽略每一段結尾的點和空白
+    let s = super::ops::key(p).split('\\').map(|c| c.trim_end_matches([' ', '.'])).collect::<Vec<_>>().join("\\");
+    if s.ends_with(':') { s + "\\" } else { s }
 }
 
 /// 網路磁碟機的代號；UNC 路徑與其他磁碟回傳 None
@@ -278,11 +307,11 @@ fn drive_letters() -> Vec<char> {
 fn drive_entry(letter: char, kind: u32, probe: bool) -> Option<Entry> {
     let root = drive_root(letter);
     let type_name = match kind {
-        DRIVE_REMOVABLE => "卸除式磁碟",
-        DRIVE_REMOTE => "網路磁碟機",
-        DRIVE_CDROM => "光碟機",
-        DRIVE_RAMDISK => "RAM 磁碟",
-        _ => "本機磁碟",
+        DRIVE_REMOVABLE => tr!("卸除式磁碟"),
+        DRIVE_REMOTE => tr!("網路磁碟機"),
+        DRIVE_CDROM => tr!("光碟機"),
+        DRIVE_RAMDISK => tr!("RAM 磁碟"),
+        _ => tr!("本機磁碟"),
     };
     let (mut label, mut info) = (String::new(), None);
     if probe {
@@ -369,8 +398,8 @@ pub(super) fn enum_shell(root: ShellRoot, cancel: Arc<AtomicBool>) -> Receiver<R
     std::thread::spawn(move || {
         let _com = Com::new();
         let (folder, kind) = match &root {
-            ShellRoot::Network => (unsafe { SHGetKnownFolderItem(&FOLDERID_NetworkFolder, KF_FLAG_DEFAULT, None) }, "電腦"),
-            ShellRoot::Server(p) => (shell_item(p.to_string_lossy().trim_end_matches('\\')), "檔案共用"),
+            ShellRoot::Network => (unsafe { SHGetKnownFolderItem(&FOLDERID_NetworkFolder, KF_FLAG_DEFAULT, None) }, tr!("電腦")),
+            ShellRoot::Server(p) => (shell_item(p.to_string_lossy().trim_end_matches('\\')), tr!("檔案共用")),
         };
         let r = folder.and_then(|folder: IShellItem| {
             each_item(&folder, |item| {
@@ -441,10 +470,20 @@ fn load_quick_access() -> windows::core::Result<(Vec<QuickItem>, Vec<RecentItem>
     Ok((quick, recent))
 }
 
+/// 語言和 Windows 不同時，已知資料夾改用自己的翻譯
+fn own_name(p: &Path) -> Option<String> {
+    if !crate::i18n::differs() {
+        return None;
+    }
+    let k = Known::LIBRARY.into_iter().find(|&k| known_folder(k).is_some_and(|f| same_path(&f, p)))?;
+    Some(k.label().to_owned())
+}
+
 fn quick_item(path: PathBuf, name: String, pinned: bool) -> QuickItem {
+    let name = own_name(&path).unwrap_or(name);
     let known = Known::LIBRARY.into_iter().any(|k| known_folder(k).is_some_and(|p| same_path(&p, &path)));
     let subtitle = if known {
-        if onedrive_dir().is_some_and(|o| path.starts_with(o)) { "OneDrive".into() } else { ON_THIS_PC.into() }
+        if onedrive_dir().is_some_and(|o| path.starts_with(o)) { "OneDrive".into() } else { on_this_pc() }
     } else {
         path.parent().map(short_location).unwrap_or_default()
     };
@@ -468,7 +507,7 @@ fn default_quick() -> Vec<QuickItem> {
         .into_iter()
         .filter_map(|k| {
             let path = known_folder(k)?;
-            Some(QuickItem { name: k.label().into(), path, subtitle: ON_THIS_PC.into(), pinned: true })
+            Some(QuickItem { name: k.label().into(), path, subtitle: on_this_pc(), pinned: true })
         })
         .collect()
 }
@@ -634,18 +673,27 @@ fn favorites_file() -> Option<PathBuf> {
     Some(PathBuf::from(std::env::var_os("APPDATA")?).join("RustExplorer").join("favorites.txt"))
 }
 
-fn read_favorites() -> Vec<RecentItem> {
-    let text = favorites_file().and_then(|f| std::fs::read_to_string(f).ok()).unwrap_or_default();
+fn parse_favorites(text: &str) -> Vec<RecentItem> {
     text.lines().map(str::trim).filter(|l| !l.is_empty()).map(|l| recent_item(PathBuf::from(l), None)).collect()
 }
 
-fn write_favorites(items: &[RecentItem]) {
-    if let Some(f) = favorites_file() {
-        if let Some(d) = f.parent() {
-            let _ = std::fs::create_dir_all(d);
-        }
-        let text: String = items.iter().map(|i| format!("{}\n", i.path.display())).collect();
-        let _ = std::fs::write(f, text);
+fn read_favorites() -> Vec<RecentItem> {
+    parse_favorites(&favorites_file().and_then(|f| std::fs::read_to_string(f).ok()).unwrap_or_default())
+}
+
+/// 以檔案裡最新的為準來改，其他視窗加的不會不見；存不進去時只改這個視窗的。
+fn edit_favorites(items: &mut Vec<RecentItem>, f: impl Fn(&mut Vec<RecentItem>)) {
+    let saved = favorites_file().is_some_and(|file| {
+        let new = |old: Option<&str>| {
+            *items = parse_favorites(old.unwrap_or_default());
+            f(items);
+            // 空的也留一個換行，`store` 才分得出不是寫到一半
+            if items.is_empty() { "\n".into() } else { items.iter().map(|i| format!("{}\n", i.path.display())).collect() }
+        };
+        crate::store::change(&file, new).is_ok()
+    });
+    if !saved {
+        f(items);
     }
 }
 
@@ -816,6 +864,14 @@ impl Places {
         }
     }
 
+    /// 換了語言：先前記住的名稱全部重查。
+    pub fn renamed(&mut self) {
+        lock(&NAMES).clear();
+        self.quick = default_quick();
+        self.children.clear();
+        self.refresh();
+    }
+
     /// 重新在背景載入全部。
     pub fn refresh(&mut self) {
         self.refresh_shell();
@@ -905,14 +961,16 @@ impl Places {
 
     pub fn add_favorite(&mut self, p: &Path) {
         if !self.is_favorite(p) {
-            self.favorites.push(recent_item(p.to_path_buf(), None));
-            write_favorites(&self.favorites);
+            edit_favorites(&mut self.favorites, |v| {
+                if !v.iter().any(|f| same_path(&f.path, p)) {
+                    v.push(recent_item(p.to_path_buf(), None));
+                }
+            });
             self.refresh_shell();
         }
     }
     pub fn remove_favorite(&mut self, p: &Path) {
-        self.favorites.retain(|f| !same_path(&f.path, p));
-        write_favorites(&self.favorites);
+        edit_favorites(&mut self.favorites, |v| v.retain(|f| !same_path(&f.path, p)));
     }
     pub fn is_favorite(&self, p: &Path) -> bool {
         self.favorites.iter().any(|q| same_path(&q.path, p))
@@ -1069,6 +1127,10 @@ fn file_label(p: &Path) -> String {
 
 /// 有 desktop.ini 的資料夾向 Shell 詢問在地化名稱並記住。與檔名相同時回傳 None。只能在背景執行緒呼叫。
 pub(super) fn localized_folder(p: &Path) -> Option<String> {
+    if let Some(n) = own_name(p) {
+        lock(&NAMES).insert(p.to_path_buf(), n.clone());
+        return Some(n);
+    }
     let name = if exists_attr(&p.join("desktop.ini")) {
         shell_item(&p.to_string_lossy()).ok().and_then(|i| item_text(&i, SIGDN_NORMALDISPLAY))
     } else {
@@ -1163,6 +1225,14 @@ fn percent_decode(s: &str) -> String {
 
 fn named_location(name: &str) -> Option<Location> {
     let known = |k| known_folder(k).map(Location::Path);
+    // 畫面上顯示的名稱，不論現在是哪種語言
+    let page = [Location::Home, Location::Gallery, Location::ThisPc, Location::Network];
+    if let Some(l) = page.into_iter().find(|l| l.title().eq_ignore_ascii_case(name)) {
+        return Some(l);
+    }
+    if let Some(k) = Known::LIBRARY.into_iter().find(|k| k.label().eq_ignore_ascii_case(name)) {
+        return known(k);
+    }
     match name.to_lowercase().as_str() {
         "常用" | "首頁" | "快速存取" | "home" | "quick access" => Some(Location::Home),
         "圖庫" | "gallery" => Some(Location::Gallery),
@@ -1287,6 +1357,8 @@ pub fn resolve_text(text: &str) -> Option<Location> {
 
 #[cfg(test)]
 mod tests {
+    use windows::Win32::Storage::FileSystem::GetShortPathNameW;
+
     use super::*;
 
     /// 只檢查字串與登錄檔，不會真的存取路徑
@@ -1299,6 +1371,33 @@ mod tests {
             assert_eq!(wsl_missing(Path::new(p)), a, "{p}");
         }
         assert_eq!(resolve_text(r"\\wsl.localhost").is_none(), a);
+    }
+
+    #[test]
+    fn protected_in_any_spelling() {
+        let d = known_folder(Known::Downloads).unwrap();
+        let s = d.display().to_string();
+        for p in [s.clone(), s.to_uppercase(), s.to_lowercase(), format!(r"\\?\{s}"), format!(r"{s}\"), format!("{s}. "), s.replace('\\', "/")] {
+            assert!(is_protected(Path::new(&p)), "{p}");
+        }
+        for p in [r"C:\", "c:", r"\\?\C:\", r"\\server\share\"] {
+            assert!(is_protected(Path::new(p)), "{p}");
+        }
+        for p in [format!("{s}2"), format!(r"{s}\a"), r"C:\a~1".into(), r"\\server\share\DOWNLO~1".into()] {
+            assert!(!is_protected(Path::new(&p)), "{p}");
+        }
+    }
+
+    /// 系統有替這個資料夾產生短檔名時才測得到
+    #[test]
+    fn short_names_are_resolved() {
+        let long = std::env::temp_dir().join(format!("explorer long name {}", std::process::id()));
+        std::fs::create_dir_all(&long).unwrap();
+        let mut buf = [0u16; 1024];
+        let n = unsafe { GetShortPathNameW(&HSTRING::from(long.as_os_str()), Some(&mut buf)) } as usize;
+        let short = PathBuf::from(String::from_utf16_lossy(&buf[..n]));
+        assert_eq!(one_form(&short), one_form(&long));
+        std::fs::remove_dir(&long).unwrap();
     }
 
     #[test]

@@ -69,19 +69,19 @@ struct Item {
 fn message(e: &ZipError) -> String {
     match e {
         ZipError::Io(e) => match e.raw_os_error() {
-            Some(2 | 3) => "找不到這個壓縮檔。它可能已被移動、重新命名或刪除。".into(),
-            Some(5) => "您沒有存取這個壓縮檔的權限。".into(),
-            Some(32 | 33) => "這個壓縮檔正由另一個程式使用中。".into(),
-            Some(112) => "磁碟空間不足。".into(),
-            _ => "壓縮檔的內容已損毀。".into(),
+            Some(2 | 3) => tr!("找不到這個壓縮檔。它可能已被移動、重新命名或刪除。").into(),
+            Some(5) => tr!("您沒有存取這個壓縮檔的權限。").into(),
+            Some(32 | 33) => tr!("這個壓縮檔正由另一個程式使用中。").into(),
+            Some(112) => tr!("磁碟空間不足。").into(),
+            _ => tr!("壓縮檔的內容已損毀。").into(),
         },
         ZipError::CompressionMethodNotSupported(_) => {
-            "這個壓縮檔使用了無法直接讀取的壓縮方式，請改用「全部解壓縮」。".into()
+            tr!("這個壓縮檔使用了無法直接讀取的壓縮方式，請改用「全部解壓縮」。").into()
         }
         ZipError::InvalidPassword | ZipError::UnsupportedArchive(ZipError::PASSWORD_REQUIRED) => {
-            "壓縮檔受密碼保護，無法在這裡開啟內容。".into()
+            tr!("壓縮檔受密碼保護，無法在這裡開啟內容。").into()
         }
-        _ => "這不是有效的 ZIP 壓縮檔，或是檔案已損毀。".into(),
+        _ => tr!("這不是有效的 ZIP 壓縮檔，或是檔案已損毀。").into(),
     }
 }
 
@@ -206,7 +206,7 @@ pub(super) fn list(file: &Path, inner: &Path, mut push: impl FnMut(Entry) -> boo
         }
     }
     if !found {
-        return Err("壓縮檔裡已經沒有這個資料夾。".into());
+        return Err(tr!("壓縮檔裡已經沒有這個資料夾。").into());
     }
     for (name, at) in folders.into_values() {
         if !push(entry(root.join(&name), &name, true, at.map(|n| &all[n]))) {
@@ -269,7 +269,7 @@ pub(super) fn extract(
     let mut top: Vec<PathBuf> = vec![];
     for i in &all {
         if stop() {
-            return Err("已取消".into());
+            return Err(tr!("已取消").into());
         }
         let Some(cut) = owner(&i.name) else { continue };
         // 大小寫轉換可能改變長度，切在字元邊界外就保守地用完整路徑
@@ -292,7 +292,7 @@ pub(super) fn extract(
             }
         }
     }
-    if top.is_empty() { Err("壓縮檔裡已經沒有這些項目。".into()) } else { Ok(top) }
+    if top.is_empty() { Err(tr!("壓縮檔裡已經沒有這些項目。").into()) } else { Ok(top) }
 }
 
 fn write_one(zip: &mut Archive, i: &Item, want: PathBuf, stop: &impl Fn() -> bool) -> Result<PathBuf, String> {
@@ -316,7 +316,7 @@ fn write_one(zip: &mut Archive, i: &Item, want: PathBuf, stop: &impl Fn() -> boo
     let mut total = 0u64;
     loop {
         if stop() {
-            return Err("已取消".into());
+            return Err(tr!("已取消").into());
         }
         let k = src.read(&mut buf).map_err(io)?;
         if k == 0 {
@@ -325,7 +325,7 @@ fn write_one(zip: &mut Archive, i: &Item, want: PathBuf, stop: &impl Fn() -> boo
         total += k as u64;
         // 內容比宣稱的還大：檔案已損毀，或是故意要塞滿磁碟
         if total > i.size {
-            return Err("壓縮檔的內容已損毀。".into());
+            return Err(tr!("壓縮檔的內容已損毀。").into());
         }
         f.write_all(&buf[..k]).map_err(io)?;
     }

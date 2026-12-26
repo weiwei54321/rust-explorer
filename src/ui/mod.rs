@@ -1,17 +1,52 @@
 //! 介面。每個 `show` 只讀取狀態並把 `Action` 推進 `out`。
+pub mod addons;
+pub mod backdrop;
 pub mod chrome;
 pub mod context_menu;
 pub mod details_pane;
 pub mod files;
 pub mod home;
 pub mod preview;
+pub mod settings;
 pub mod sidebar;
 pub mod tools;
+pub mod update;
 
-use eframe::egui::{Align2, Color32, Rect, Ui, pos2};
+use eframe::egui::{Align2, Color32, Context, Id, Pos2, Rect, Ui, pos2};
 
 use crate::model::IconTex;
 use crate::theme;
+
+/// 「按一下就開啟」時，習慣性連按的第二下。
+#[derive(Clone, Copy)]
+struct Opened {
+    at: f64,
+    pos: Pos2,
+    echo: bool,
+}
+
+fn opened_id() -> Id {
+    Id::unique("opened_by_click")
+}
+
+/// 剛用一下點擊開啟了項目。
+fn opened_by_click(ctx: &Context) {
+    if let Some((at, pos)) = ctx.input(|i| i.pointer.interact_pos().map(|p| (i.time, p))) {
+        ctx.data_mut(|d| d.insert_temp(opened_id(), Opened { at, pos, echo: false }));
+    }
+}
+
+/// 這次按下只是剛才那一下的連按，要忽略：畫面可能已經換成新資料夾，會開到游標下剛好出現的項目。
+fn echo_click(ctx: &Context) -> bool {
+    let Some(mut o) = ctx.data(|d| d.get_temp::<Opened>(opened_id())) else { return false };
+    let press = ctx.input(|i| i.pointer.primary_pressed().then(|| (i.time, i.pointer.interact_pos())));
+    if let Some((now, pos)) = press {
+        let limit = unsafe { windows::Win32::UI::Input::KeyboardAndMouse::GetDoubleClickTime() } as f64 / 1000.0;
+        o.echo = now - o.at <= limit && pos.is_some_and(|p| p.distance(o.pos) < 8.0);
+        ctx.data_mut(|d| d.insert_temp(opened_id(), o));
+    }
+    o.echo
+}
 
 /// 把圖示畫進 `rect`，保持比例置中；`alpha` 給剪下／隱藏項目用（1.0 = 不透明）。
 /// 還沒載入（None）時畫替代字元。
@@ -59,4 +94,35 @@ pub fn text_clipped(
     let w = galley.size().x;
     ui.painter().galley(pos, galley, color);
     w
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use eframe::egui::{Event, Modifiers, PointerButton, RawInput};
+
+    #[test]
+    fn a_double_click_opens_once() {
+        let ctx = Context::default();
+        let click = |t: f64, x: f32, pressed: bool| {
+            let pos = pos2(x, 5.0);
+            let ev = Event::PointerButton { pos, button: PointerButton::Primary, pressed, modifiers: Modifiers::NONE };
+            let raw = RawInput { time: Some(t), events: vec![Event::PointerMoved(pos), ev], ..Default::default() };
+            let mut echo = false;
+            let mut drawn = ctx.run_ui(raw, |ui| {
+                echo = echo_click(ui.ctx());
+                if !pressed && !echo {
+                    opened_by_click(ui.ctx());
+                }
+            });
+            drawn.textures_delta.clear();
+            echo
+        };
+        assert!(!click(1.0, 5.0, true) && !click(1.05, 5.0, false));
+        // 連按的第二下，按下和放開都不算
+        assert!(click(1.2, 6.0, true) && click(1.25, 6.0, false));
+        // 別的位置，或隔了一陣子，是新的一下
+        assert!(!click(1.3, 90.0, true) && !click(1.35, 90.0, false));
+        assert!(!click(9.0, 90.0, true) && !click(9.1, 90.0, false));
+    }
 }

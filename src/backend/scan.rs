@@ -273,7 +273,7 @@ fn level(root: &Path, p: &Progress, top: bool) -> Node {
     if kids.len() > KEEP {
         let rest = kids.split_off(KEEP);
         let sum = rest.iter().fold((0, 0), |a, k| (a.0 + k.bytes, a.1 + k.files));
-        kids.push(Node { name: format!("其他 {} 個項目", rest.len()), bytes: sum.0, files: sum.1, ..Node::default() });
+        kids.push(Node { name: trf!("其他 {} 個項目", rest.len()), bytes: sum.0, files: sum.1, ..Node::default() });
     }
     kids.shrink_to_fit();
     let name = root.file_name().map_or_else(|| root.display().to_string(), |n| n.to_string_lossy().into_owned());

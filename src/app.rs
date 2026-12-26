@@ -3,7 +3,7 @@
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{Receiver, Sender, channel};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use eframe::egui::{
     self, Align2, CentralPanel, Context, CursorIcon, Event, Frame, Id, Key, Modifiers, Order,
@@ -15,12 +15,28 @@ use crate::backend::icons::IconCache;
 use crate::backend::listing::{self, Arrange, LoadMsg, Watcher};
 use crate::backend::ops::{self, NativeMenuResult, OpEvent, OpKind, Ops};
 use crate::backend::places::{self, Places};
+use crate::addon_host::{self, Outcome};
+use crate::addons::{self, Addons};
+use crate::backend::dialog::{self, Pick};
+use crate::backend::update::{self, Updater};
 use crate::backend::{drop, netdrive, window, zipfs};
+use crate::i18n;
+use crate::look::{Back, Look};
 use crate::model::*;
 use crate::plugins::{Plugin, Tool};
+use crate::script::{Plan, Step};
 use crate::settings::Settings;
 use crate::views::{FolderView, Views};
+use crate::theme::{FontError, FontLoad};
 use crate::{theme, ui};
+
+fn not_saved() -> &'static str {
+    tr!("存不進設定資料夾，剛才的更動在關閉程式後會消失。")
+}
+
+/// 設定存不進去時，隔多久再試
+/// 設定存不進去時，隔多久再試；最後一個會一直用下去
+const SAVE_RETRY: [Duration; 3] = [Duration::from_secs(5), Duration::from_secs(30), Duration::from_secs(300)];
 
 /// 背景工作的結果
 enum Job {
@@ -34,7 +50,33 @@ enum Job {
     DriveConnected(char),
     /// 網路磁碟機有變動，或使用者取消了
     DrivesChanged,
+    /// 使用者在對話框選了檔案
+    Picked(Pick, PathBuf),
+    /// 插件的檔案動作做完了；第二個值是有沒有全部成功
+    PlanDone(AfterPlan, bool),
     Failed(String),
+}
+
+/// 插件的檔案動作成功之後才做的事
+struct AfterPlan {
+    name: String,
+    idle: bool,
+    steps: Vec<Step>,
+    text: String,
+    folder: Option<PathBuf>,
+}
+
+impl AfterPlan {
+    /// 檔案動作失敗時，後面的動作和完成訊息都不要，只留下說明。第二個值是失敗的說明。
+    fn settle(mut self, ok: bool) -> (Self, Option<String>) {
+        if ok {
+            return (self, None);
+        }
+        let skipped = !std::mem::take(&mut self.steps).is_empty();
+        self.text.clear();
+        let why = skipped.then(|| trf!("{}: 檔案沒有全部處理完成，所以接下來的動作都沒有執行。", self.name));
+        (self, why)
+    }
 }
 
 pub struct App {
@@ -42,6 +84,15 @@ pub struct App {
     watcher: Watcher,
     next_tab_id: u64,
     saved_settings: Settings,
+    /// 上次沒有存成的時間
+    save_retry: Option<(Instant, usize)>,
+    /// 畫面上用的自訂字型
+    font: Option<theme::Font>,
+    font_load: Option<FontLoad>,
+    /// 畫面上已經套用的設定；和 `st.settings` 不同時要更新
+    applied: Settings,
+    /// 畫面上的外觀；插件可以暫時改掉使用者設定的
+    look: Look,
     views: Views,
     jobs: (Sender<Job>, Receiver<Job>),
     /// 正從其他程式拖進來的檔案
@@ -61,6 +112,8 @@ pub struct App {
     /// 需要在 frame 結尾、放開所有借用後才執行的阻塞式系統呼叫
     native_menu: Option<MenuTarget>,
     drag_out: Option<Vec<PathBuf>>,
+    /// 上一個 frame 有開著設定之類的視窗
+    tool_shown: bool,
     #[cfg(debug_assertions)]
     dev: Option<crate::dev::DevScript>,
 }
@@ -70,6 +123,8 @@ impl App {
         cc: &eframe::CreationContext<'_>,
         start: Option<String>,
         cascade: bool,
+        // 更新後重新啟動
+        restarted: bool,
         #[cfg(debug_assertions)] dev: Option<crate::dev::DevScript>,
     ) -> Self {
         let ctx = &cc.egui_ctx;
@@ -78,9 +133,19 @@ impl App {
             _ => 0,
         };
         let settings = Settings::load();
-        let light = window::system_is_light();
-        theme::install(ctx, light);
-        window::install(hwnd, ctx, light);
+        // 語言要最先決定，後面載入的名稱才會是對的
+        i18n::set(settings.lang);
+        listing::set_iso_date(settings.iso_date);
+        let load = FontLoad::new(ctx, &settings.font, None);
+        // 很快就讀好的直接用，否則先用系統的字型開視窗
+        let loaded = load.wait();
+        let font_load = loaded.is_none().then_some(load);
+        let font_error = loaded.as_ref().and_then(|r| r.as_ref().err().copied());
+        let font = loaded.and_then(|r| r.ok().flatten());
+        theme::install_fonts(ctx, font.clone());
+        ctx.set_zoom_factor(f32::from(settings.zoom) / 100.0);
+        window::install(hwnd, ctx);
+        restyle(ctx, hwnd, &settings.look, window::system_is_light());
         drop::register(hwnd, ctx);
         std::thread::spawn(zipfs::clean_temp);
         if let Some(mut p) = settings.window {
@@ -122,11 +187,23 @@ impl App {
                 shelf: vec![],
                 sizes: crate::backend::scan::Sizes::new(ctx),
                 settings: settings.clone(),
+                addons: Addons::load(),
+                host: Default::default(),
+                backdrop: Default::default(),
+                #[cfg(debug_assertions)]
+                update: Updater::new(ctx, dev.is_some()),
+                #[cfg(not(debug_assertions))]
+                update: Updater::new(ctx, false),
             },
             watcher: Watcher::new(ctx),
             next_tab_id: 1,
+            views: Views::load(settings.folder_view),
+            applied: settings.clone(),
+            look: settings.look.clone(),
             saved_settings: settings,
-            views: Views::load(),
+            save_retry: None,
+            font,
+            font_load,
             jobs: channel(),
             external: None,
             was_external: false,
@@ -139,13 +216,17 @@ impl App {
             extracted: None,
             native_menu: None,
             drag_out: None,
+            tool_shown: false,
             #[cfg(debug_assertions)]
             dev,
         };
+        if let Some(e) = font_error {
+            app.font_failed(ctx, e, None);
+        }
         match start.as_deref().and_then(places::resolve_text) {
             Some(loc) => app.open_tab(ctx, loc),
             None => {
-                if !cascade && app.st.settings.plugins.on(Plugin::RestoreTabs) {
+                if !cascade && (restarted || app.st.settings.plugins.on(Plugin::RestoreTabs)) {
                     let (tabs, active) = (app.st.settings.tabs.clone(), app.st.settings.active_tab);
                     for l in tabs.iter().take(50).filter_map(|t| tab_from_text(t)) {
                         app.open_tab(ctx, l);
@@ -155,11 +236,240 @@ impl App {
                     }
                 }
                 if app.st.tabs.is_empty() {
-                    app.open_tab(ctx, Location::Home);
+                    let l = app.start_location();
+                    app.open_tab(ctx, l);
                 }
             }
         }
         app
+    }
+
+    // ───────── 設定 ─────────
+
+    /// 啟動與新分頁顯示的位置
+    fn start_location(&self) -> Location {
+        tab_from_text(&self.st.settings.start).unwrap_or(Location::Home)
+    }
+
+    /// 字型不能用。`before` 是使用者換字型之前的設定，None 表示程式剛啟動。
+    fn font_failed(&mut self, ctx: &Context, e: FontError, before: Option<String>) {
+        let back = match before {
+            Some(f) => f,
+            // 暫時讀不到的留著，下次再試；畫不出字的不必再試
+            None if e == FontError::Missing => return,
+            None => String::new(),
+        };
+        (self.st.settings.font, self.applied.font) = (back.clone(), back);
+        self.toast(ctx, e.text(), true);
+    }
+
+    /// 背景讀的字型好了就換上。回傳要不要重新安裝字型。
+    fn font_arrived(&mut self, ctx: &Context) -> bool {
+        let Some(r) = self.font_load.as_ref().and_then(|l| l.poll()) else { return false };
+        let Some(load) = self.font_load.take() else { return false };
+        // 這段時間又改選了別的，由 apply_settings 處理
+        if load.file() != self.st.settings.font {
+            return false;
+        }
+        match r {
+            Ok(f) => {
+                self.font = f;
+                true
+            }
+            Err(e) => {
+                self.font_failed(ctx, e, load.before());
+                false
+            }
+        }
+    }
+
+    /// 設定視窗只改 `st.settings`，實際生效都在這裡。
+    fn apply_settings(&mut self, ctx: &Context) {
+        let mut fonts = self.font_arrived(ctx);
+        if self.st.settings == self.applied {
+            if fonts {
+                theme::install_fonts(ctx, self.font.clone());
+            }
+            return;
+        }
+        let old = std::mem::replace(&mut self.applied, self.st.settings.clone());
+        let new = self.st.settings.clone();
+        let lang = old.lang != new.lang && i18n::set(new.lang);
+        if old.font != new.font {
+            // 前一個還沒讀好就又換了的話，失敗時要退回更早的那個
+            let before = self.font_load.take().and_then(FontLoad::before).unwrap_or(old.font);
+            if new.font.is_empty() {
+                self.font = None;
+                fonts = true;
+            } else {
+                self.font_load = Some(FontLoad::new(ctx, &new.font, Some(before)));
+            }
+        }
+        if lang || fonts {
+            theme::install_fonts(ctx, self.font.clone());
+        }
+        if old.zoom != new.zoom {
+            ctx.set_zoom_factor(f32::from(new.zoom) / 100.0);
+        }
+        listing::set_iso_date(new.iso_date);
+        if old.folder_view != new.folder_view {
+            self.views.usual = Some(new.folder_view);
+            for t in self.st.tabs.iter_mut().filter(|t| t.search_active.is_none()) {
+                use_view(t, self.views.get(&t.location));
+            }
+        }
+        if lang {
+            self.st.places.renamed();
+            self.st.addons.reload();
+        }
+        if lang || old.show_hidden != new.show_hidden || old.folder_view != new.folder_view {
+            for i in 0..self.st.tabs.len() {
+                self.arrange(i);
+            }
+        }
+        if lang && self.st.tab().search_active.is_none() {
+            self.start_load(ctx, true);
+        }
+        ctx.request_repaint();
+    }
+
+    fn picked(&mut self, ctx: &Context, what: Pick, p: PathBuf) {
+        let text = p.to_string_lossy().into_owned();
+        match what {
+            Pick::Background => (self.st.settings.look.image, self.st.settings.look.back) = (text, Back::Image),
+            Pick::Video => (self.st.settings.look.video, self.st.settings.look.back) = (text, Back::Video),
+            Pick::Font => self.st.settings.font = text,
+            Pick::StartFolder => self.st.settings.start = text,
+            Pick::Theme => {
+                // 只讀開頭：主題檔很小，選錯檔案時不會把整個檔案載入
+                let read = || {
+                    use std::io::Read;
+                    let mut b = vec![];
+                    std::fs::File::open(&p)?.take(64 << 10).read_to_end(&mut b)?;
+                    std::io::Result::Ok(b)
+                };
+                match read().ok().and_then(|b| Look::import(&String::from_utf8_lossy(&b))) {
+                    Some(l) => {
+                        self.st.settings.look = l;
+                        self.toast(ctx, tr!("已套用主題"), false);
+                    }
+                    None => self.toast(ctx, tr!("這不是主題檔。"), true),
+                }
+            }
+            Pick::SaveTheme => match std::fs::write(&p, self.st.settings.look.export()) {
+                Ok(()) => self.toast(ctx, tr!("已匯出主題"), false),
+                Err(e) => self.toast(ctx, ops::io_message(&e), true),
+            },
+            Pick::Plugin => match addons::read(&p) {
+                Ok(src) => {
+                    let r = ui::addons::Review::install(src, addons::id_from(&p), &self.st);
+                    self.show_tool(ui::tools::OpenTool::addon(r));
+                }
+                Err(m) => self.toast(ctx, m, true),
+            },
+            Pick::AddonFolder => self.st.host.picked(p),
+        }
+    }
+
+    fn update(&mut self, ctx: &Context, a: update::Ask) {
+        use update::Ask;
+        match a {
+            Ask::Check => self.st.update.check(false),
+            Ask::Show => self.show_tool(ui::tools::OpenTool::update()),
+            Ask::Install => self.st.update.install(false),
+            Ask::Skip => self.st.update.skip(),
+            Ask::Page => ops::open_url(self.st.hwnd, update::PAGE),
+            Ask::Restart if self.st.ops.is_busy() => self.toast(ctx, tr!("檔案處理完才能重新啟動。"), true),
+            Ask::Restart => {
+                self.save_window();
+                match self.st.update.relaunch() {
+                    Ok(()) => ctx.send_viewport_cmd(ViewportCommand::Close),
+                    Err(m) => self.toast(ctx, m, true),
+                }
+            }
+        }
+    }
+
+    fn show_tool(&mut self, t: ui::tools::OpenTool) {
+        self.st.preview = None;
+        self.st.tool = Some(t);
+    }
+
+    // ───────── 自訂插件 ─────────
+
+    fn review_addon(&mut self, ctx: &Context, id: &str, enabling: bool) {
+        match ui::addons::Review::open(id, &self.st, enabling) {
+            Ok(r) => self.show_tool(ui::tools::OpenTool::addon(r)),
+            Err(m) => self.toast(ctx, m, true),
+        }
+    }
+
+    fn outcome(&mut self, ctx: &Context, v: Vec<Outcome>) {
+        use ui::{addons as view, tools::OpenTool};
+        for o in v {
+            match o {
+                Outcome::Plan(p) => self.do_plan(ctx, p),
+                Outcome::Confirm(p) => self.show_tool(OpenTool::confirm(view::Confirm::new(p, &self.st))),
+                Outcome::Ask(q) => self.show_tool(OpenTool::ask(view::Ask::new(q, &self.st))),
+                Outcome::Gate(s) => self.show_tool(OpenTool::gate(view::Gate::new(s, &self.st))),
+                Outcome::Toast(text, error) => self.toast(ctx, text, error),
+            }
+        }
+    }
+
+    fn do_plan(&mut self, ctx: &Context, plan: Plan) {
+        let leaving: Vec<PathBuf> = plan.steps.iter().filter_map(|s| s.source().cloned()).collect();
+        if self.refuse_protected(ctx, &leaving) {
+            return;
+        }
+        self.st.host.did(&plan);
+        let name = self.st.addons.get(&plan.id).map(|a| a.manifest.name.clone()).unwrap_or_default();
+        let (files, rest): (Vec<Step>, Vec<Step>) = plan.steps.into_iter().partition(Step::on_files);
+        let guard = plan.guard;
+        let idle = files.is_empty() && rest.is_empty() && plan.messages.is_empty();
+        let text = if idle { trf!("「{}」沒有需要做的事。", name) } else { plan.messages.join("\n") };
+        let next = AfterPlan { name, idle, steps: rest, text, folder: self.current_dir() };
+        if files.is_empty() {
+            return self.after_plan(ctx, next, true);
+        }
+        let t = self.st.tab();
+        self.op_from = Some((t.id, t.location.clone(), t.selection.set.clone()));
+        self.touch(&leaving);
+        let (tx, wake) = (self.jobs.0.clone(), ctx.clone());
+        self.st.ops.run_plan(files, guard, move |ok| {
+            let _ = tx.send(Job::PlanDone(next, ok));
+            wake.request_repaint();
+        });
+    }
+
+    /// 檔案都處理好了才開啟檔案或執行程式：它們可能要用到剛產生的檔案。
+    fn after_plan(&mut self, ctx: &Context, p: AfterPlan, ok: bool) {
+        let (p, failed) = p.settle(ok);
+        if let Some(m) = failed {
+            self.toast(ctx, m, true);
+        }
+        for s in p.steps {
+            match s {
+                Step::CopyText(t) => ctx.copy_text(t),
+                Step::OpenUrl(u) => ops::open_url(self.st.hwnd, &u),
+                Step::Open(f) => ops::open(self.st.hwnd, &f),
+                Step::Run(program, args) => {
+                    if let Err(m) = ops::launch(&program, &args, p.folder.as_deref()) {
+                        self.toast(ctx, m, true);
+                    }
+                }
+                _ => {}
+            }
+        }
+        let long = p.text.contains('\n') || p.text.chars().count() > 80;
+        // 這段時間使用者可能開了別的視窗，不要蓋掉它
+        if long && self.st.tool.is_none() {
+            self.show_tool(ui::tools::OpenTool::message(ui::addons::Message::new(p.name, p.text)));
+        } else if p.idle {
+            self.toast(ctx, p.text, false);
+        } else if !p.text.is_empty() {
+            self.toast(ctx, format!("{}: {}", p.name, p.text), false);
+        }
     }
 
     // ───────── 分頁與導覽 ─────────
@@ -360,11 +670,7 @@ impl App {
 
     fn poll(&mut self, ctx: &Context) {
         if window::take_theme_changed() {
-            let light = window::system_is_light();
-            if light != theme::is_light() {
-                theme::apply(ctx, light);
-                window::style(self.st.hwnd, light);
-            }
+            restyle(ctx, self.st.hwnd, &self.look, window::system_is_light());
         }
         if window::take_drives_changed() {
             self.st.places.drives_plugged();
@@ -410,7 +716,9 @@ impl App {
 
         let events = self.st.ops.poll();
         let moved = self.st.ops.take_moved();
-        self.st.tags.moved(&moved);
+        if !self.st.tags.moved(&moved) {
+            self.toast(ctx, not_saved(), true);
+        }
         for (from, to) in &moved {
             if self.shelf_leaving.remove(from) {
                 self.st.shelf.retain(|p| p != from);
@@ -421,14 +729,17 @@ impl App {
                 }
             }
         }
-        if events.iter().any(|e| matches!(e, OpEvent::Done { kind: OpKind::Rename | OpKind::Undo | OpKind::Redo, .. })) {
+        if events.iter().any(|e| matches!(e, OpEvent::Done { kind: OpKind::Rename | OpKind::Plan | OpKind::Undo | OpKind::Redo, .. })) {
             self.follow_renames(&moved);
         }
         for ev in events {
             match ev {
                 OpEvent::Done { kind, created } => {
-                    if kind == OpKind::Move {
-                        self.finish_cut();
+                    match kind {
+                        OpKind::Move => self.finish_cut(),
+                        OpKind::Plan => self.st.host.made(&created),
+                        OpKind::Undo | OpKind::Redo => self.st.host.hush(),
+                        _ => {}
                     }
                     self.update_search_results();
                     self.extracted = created.first().filter(|_| kind == OpKind::Extract).cloned();
@@ -436,7 +747,7 @@ impl App {
                         && let Some(d) = created.first().and_then(|p| p.parent())
                         && self.current_dir().as_deref() != Some(d)
                     {
-                        self.toast(ctx, format!("已解壓縮到「{}」", places::display_name(d)), false);
+                        self.toast(ctx, trf!("已解壓縮到「{}」", places::display_name(d)), false);
                     }
                     // 操作期間使用者可能已切到別處，只有還在同一個資料夾時才選取結果
                     let here = self.current_dir();
@@ -482,8 +793,12 @@ impl App {
         let focused = ctx.input(|i| i.focused);
         if focused && !self.was_focused {
             self.sync_clipboard();
+            self.st.addons.reload();
         }
         self.was_focused = focused;
+        let folder = self.current_dir();
+        let todo = addon_host::tick(ctx, &mut self.st, folder);
+        self.outcome(ctx, todo);
 
         let now = ctx.input(|i| i.time);
         self.st.toasts.retain(|t| t.until > now);
@@ -493,6 +808,9 @@ impl App {
     }
 
     fn after_load(&mut self, i: usize) {
+        if i == self.st.active {
+            self.st.host.loaded();
+        }
         let t = &mut self.st.tabs[i];
         // 移除已不存在的選取
         let alive: HashSet<&PathBuf> = t.entries.iter().map(|e| &e.path).collect();
@@ -603,8 +921,14 @@ impl App {
     }
 
     fn toast(&mut self, ctx: &Context, text: impl Into<String>, is_error: bool) {
+        let mut text: String = text.into();
+        // 提示只有一小塊；太長的文字排版會讓畫面卡住
+        if let Some((i, _)) = text.char_indices().nth(500) {
+            text.truncate(i);
+            text.push('…');
+        }
         let until = ctx.input(|i| i.time) + if is_error { 6.0 } else { 2.5 };
-        self.st.toasts.push(Toast { text: text.into(), is_error, until });
+        self.st.toasts.push(Toast { text, is_error, until });
     }
 
     fn is_guarded(&self, p: &Path) -> bool {
@@ -616,7 +940,7 @@ impl App {
     fn refuse_protected(&mut self, ctx: &Context, paths: &[PathBuf]) -> bool {
         let bad = paths.iter().find(|p| self.is_guarded(p)).cloned();
         if let Some(p) = &bad {
-            self.toast(ctx, format!("「{}」是系統或釘選的資料夾，無法在這裡刪除或搬移。", places::display_name(p)), true);
+            self.toast(ctx, trf!("「{}」是系統或釘選的資料夾，無法在這裡刪除或搬移。", places::display_name(p)), true);
         }
         bad.is_some()
     }
@@ -645,7 +969,7 @@ impl App {
     fn apply(&mut self, ctx: &Context, action: Action) {
         let hwnd = self.st.hwnd;
         if self.zip_refuses(&action) {
-            self.toast(ctx, "ZIP 裡的項目是唯讀的，請先解壓縮再操作。", true);
+            self.toast(ctx, tr!("ZIP 裡的項目是唯讀的，請先解壓縮再操作。"), true);
             return;
         }
         if matches!(
@@ -669,7 +993,7 @@ impl App {
             Action::Navigate(l) => self.navigate(ctx, l),
             Action::NavigateText(s) => match places::resolve_text(&s) {
                 Some(l) => self.navigate(ctx, l),
-                None => self.toast(ctx, format!("Windows 找不到「{}」。請檢查拼字，然後再試一次。", s.trim()), true),
+                None => self.toast(ctx, trf!("Windows 找不到「{}」。請檢查拼字，然後再試一次。", s.trim()), true),
             },
             Action::Back => self.history(ctx, true),
             Action::Forward => self.history(ctx, false),
@@ -684,7 +1008,10 @@ impl App {
                 self.st.places.refresh();
                 self.start_load(ctx, true);
             }
-            Action::NewTab(l) => self.open_tab(ctx, l.unwrap_or(Location::Home)),
+            Action::NewTab(l) => {
+                let l = l.unwrap_or_else(|| self.start_location());
+                self.open_tab(ctx, l);
+            },
             Action::CloseTab(i) => self.close_tab(ctx, i),
             Action::ActivateTab(i) => self.activate(ctx, i),
             Action::MoveTab(a, b) => {
@@ -733,9 +1060,6 @@ impl App {
             }
             Action::ToggleHidden => {
                 self.st.settings.show_hidden ^= true;
-                for i in 0..self.st.tabs.len() {
-                    self.arrange(i);
-                }
             }
             Action::ToggleExtensions => self.st.settings.show_extensions ^= true,
             Action::ToggleDetailsPane => self.st.settings.details_pane ^= true,
@@ -815,7 +1139,7 @@ impl App {
                         self.st.cut = if cut { paths.into_iter().collect() } else { HashSet::new() };
                         self.st.can_paste = true;
                     } else {
-                        self.toast(ctx, "無法存取剪貼簿", true);
+                        self.toast(ctx, tr!("無法存取剪貼簿"), true);
                     }
                 }
             }
@@ -834,7 +1158,7 @@ impl App {
                     self.st.tab().selected_paths().iter().map(|p| format!("\"{}\"", p.display())).collect();
                 if !v.is_empty() {
                     ctx.copy_text(v.join("\r\n"));
-                    self.toast(ctx, "已複製路徑", false);
+                    self.toast(ctx, tr!("已複製路徑"), false);
                 }
             }
             Action::Delete { permanent } => {
@@ -868,7 +1192,11 @@ impl App {
                 self.st.preview = first.filter(|_| open).map(ui::preview::Preview::new);
             }
             Action::ClosePreview => self.st.preview = None,
-            Action::SetTag(paths, color) => self.st.tags.set(&paths, color),
+            Action::SetTag(paths, color) => {
+                if !self.st.tags.set(&paths, color) {
+                    self.toast(ctx, not_saved(), true);
+                }
+            }
             Action::ShelfAdd(paths) => {
                 let mut n = 0;
                 for p in paths {
@@ -877,7 +1205,7 @@ impl App {
                         n += 1;
                     }
                 }
-                let text = if n > 0 { format!("已把 {n} 個項目加入暫存籃") } else { "已經在暫存籃裡了".into() };
+                let text = if n > 0 { trf!("已把 {} 個項目加入暫存籃", n) } else { tr!("已經在暫存籃裡了").into() };
                 self.toast(ctx, text, false);
             }
             Action::ShelfRemove(p) => self.st.shelf.retain(|x| *x != p),
@@ -913,7 +1241,102 @@ impl App {
             }
             Action::CopyText(t) => {
                 ctx.copy_text(t);
-                self.toast(ctx, "已複製", false);
+                self.toast(ctx, tr!("已複製"), false);
+            }
+            Action::Update(a) => self.update(ctx, a),
+            Action::OpenSettings => self.show_tool(ui::tools::OpenTool::settings()),
+            Action::Pick(what) => {
+                let (tx, ctx) = (self.jobs.0.clone(), ctx.clone());
+                // 取消時沒有結果
+                std::thread::spawn(move || {
+                    if let Some(p) = dialog::ask(hwnd, what) {
+                        let _ = tx.send(Job::Picked(what, p));
+                        ctx.request_repaint();
+                    }
+                });
+            }
+            Action::Picked(what, p) => self.picked(ctx, what, p),
+            Action::OpenDataFolder => {
+                if let Some(d) = addons::folder() {
+                    let _ = std::fs::create_dir_all(&d);
+                    self.st.tool = None;
+                    self.open_tab(ctx, Location::Path(d));
+                }
+            }
+            Action::AddonInfo(id) => self.review_addon(ctx, &id, false),
+            Action::AddonToggle(id) => {
+                if self.st.addons.get(&id).is_some_and(|a| a.on) {
+                    if let Err(m) = self.st.addons.turn_off(&id) {
+                        self.toast(ctx, m, true);
+                    }
+                    self.st.host.forget(&id);
+                } else {
+                    self.review_addon(ctx, &id, true);
+                }
+            }
+            Action::AddonAccept(c) => {
+                self.st.tool = None;
+                self.st.host.forget(&c.id);
+                match self.st.addons.accept(&c) {
+                    Ok(()) if c.enable => self.toast(ctx, tr!("插件已啟用"), false),
+                    Ok(()) => self.toast(ctx, tr!("已新增插件。要使用時，請到拼圖選單把它啟用。"), false),
+                    Err(m) => {
+                        self.toast(ctx, m, true);
+                        // 內容剛改過的話，直接換成新的內容給使用者看
+                        if c.enable {
+                            self.review_addon(ctx, &c.id, true);
+                        }
+                    }
+                }
+            }
+            Action::AddonRemove(id) => {
+                self.st.tool = None;
+                self.st.host.forget(&id);
+                match self.st.addons.remove(&id) {
+                    Ok(()) => self.toast(ctx, tr!("已移除插件"), false),
+                    Err(m) => self.toast(ctx, m, true),
+                }
+            }
+            Action::AddonRun(id) => {
+                let here = self.current_dir();
+                let v = addon_host::manual(&mut self.st, ctx, here, &id, None);
+                self.outcome(ctx, v);
+            }
+            Action::AddonButton(id, f) => {
+                let here = self.current_dir();
+                let v = addon_host::manual(&mut self.st, ctx, here, &id, Some(f));
+                self.outcome(ctx, v);
+            }
+            Action::AddonWidget(id, place, f, value) => {
+                let here = self.current_dir();
+                let v = addon_host::widget(&mut self.st, ctx, here, &id, place, f, value);
+                self.outcome(ctx, v);
+            }
+            Action::AddonStart(s) => {
+                self.st.tool = None;
+                let v = addon_host::approved(&mut self.st, ctx, *s);
+                self.outcome(ctx, v);
+            }
+            Action::AddonPending(n, open) => {
+                let v = addon_host::pending(&mut self.st, n, open);
+                self.outcome(ctx, v);
+            }
+            Action::AddonSet(id, o, on) => {
+                if let Err(m) = self.st.addons.set(&id, o, on) {
+                    self.toast(ctx, m, true);
+                }
+            }
+            Action::AddonHotkey(id, key) => {
+                if let Err(m) = self.st.addons.set_hotkey(&id, &key) {
+                    self.toast(ctx, m, true);
+                }
+            }
+            Action::AddonClosePanel(id, place) => self.st.host.close(&id, place),
+            Action::AddonResetLook(id) => self.st.host.reset_look(&id),
+            Action::AddonClearData(id) => addons::clear_data(&id),
+            Action::AddonDo(plan) => {
+                self.st.tool = None;
+                self.do_plan(ctx, *plan);
             }
             Action::StartRename => {
                 let t = self.st.tab();
@@ -953,7 +1376,7 @@ impl App {
                 }
             }
             Action::Undo | Action::Redo if !self.st.ops.history_ready() => {
-                self.toast(ctx, "檔案操作進行中，完成後才能復原或重做。", false);
+                self.toast(ctx, tr!("檔案操作進行中，完成後才能復原或重做。"), false);
             }
             Action::Undo => self.st.ops.undo(),
             Action::Redo => self.st.ops.redo(),
@@ -1000,7 +1423,7 @@ impl App {
     fn open(&mut self, ctx: &Context, paths: Vec<PathBuf>) {
         const MAX_OPEN: usize = 15;
         if paths.len() > MAX_OPEN {
-            self.toast(ctx, format!("一次最多開啟 {MAX_OPEN} 個項目。"), true);
+            self.toast(ctx, trf!("一次最多開啟 {} 個項目。", MAX_OPEN), true);
             return;
         }
         // 已載入的項目不必再碰磁碟；網路路徑可能卡住
@@ -1087,15 +1510,15 @@ impl App {
             }
             Job::OpenFiles(v) => v.iter().for_each(|f| ops::open(self.st.hwnd, f)),
             Job::CopyFiles(_, seq) if seq != ops::clipboard_sequence() => {
-                self.toast(ctx, "解壓縮期間剪貼簿已有新內容，沒有取代它。", false);
+                self.toast(ctx, tr!("解壓縮期間剪貼簿已有新內容，沒有取代它。"), false);
             }
             Job::CopyFiles(v, _) => {
                 if ops::clipboard_set_files(self.st.hwnd, &v, false) {
                     self.st.cut.clear();
                     self.st.can_paste = true;
-                    self.toast(ctx, format!("已複製 {} 個項目", v.len()), false);
+                    self.toast(ctx, trf!("已複製 {} 個項目", v.len()), false);
                 } else {
-                    self.toast(ctx, "無法存取剪貼簿", true);
+                    self.toast(ctx, tr!("無法存取剪貼簿"), true);
                 }
             }
             Job::DriveConnected(c) => {
@@ -1103,6 +1526,8 @@ impl App {
                 self.open_tab(ctx, Location::Path(PathBuf::from(format!("{c}:\\"))));
             }
             Job::DrivesChanged => self.st.places.drives_plugged(),
+            Job::Picked(what, p) => self.picked(ctx, what, p),
+            Job::PlanDone(p, ok) => self.after_plan(ctx, p, ok),
             Job::Failed(m) => self.toast(ctx, m, true),
         }
     }
@@ -1166,8 +1591,9 @@ impl App {
         self.saved_settings.tabs.clear();
         self.st.settings.tabs = self.st.tabs.iter().filter_map(|t| tab_to_text(&t.location)).collect();
         self.st.settings.active_tab = self.st.active;
-        self.st.settings.save_changes(&self.saved_settings);
-        self.saved_settings = self.st.settings.clone();
+        if self.st.settings.save_changes(&self.saved_settings) {
+            self.saved_settings = self.st.settings.clone();
+        }
     }
 
     fn commit_rename(&mut self, ctx: &Context, path: PathBuf, new_name: String) {
@@ -1183,7 +1609,7 @@ impl App {
             return;
         }
         if name.contains(['\\', '/', ':', '*', '?', '"', '<', '>', '|']) {
-            self.toast(ctx, "檔案名稱不可以包含下列任意字元：\\ / : * ? \" < > |", true);
+            self.toast(ctx, tr!("檔案名稱不可以包含下列任意字元：\\ / : * ? \" < > |"), true);
             return;
         }
         self.touch(std::slice::from_ref(&path));
@@ -1223,6 +1649,9 @@ impl App {
         }
         if hit(ctrl, Key::Tab) {
             out.push(Action::ActivateTab((self.st.active + 1) % self.st.tabs.len()));
+        }
+        if hit(ctrl, Key::Comma) {
+            out.push(Action::OpenSettings);
         }
         if hit(ctrl, Key::T) {
             out.push(Action::NewTab(None));
@@ -1280,6 +1709,7 @@ impl App {
         {
             return;
         }
+        out.extend(addon_host::hotkey(ctx, &self.st));
         if hit(ctrl | shift, Key::N) {
             out.push(Action::NewFolder);
         }
@@ -1399,6 +1829,14 @@ impl App {
     }
 }
 
+/// 換上配色，連同系統畫的視窗外框。
+pub fn restyle(ctx: &Context, hwnd: isize, look: &Look, system_light: bool) {
+    theme::apply(ctx, look, system_light);
+    let rgb = |c: egui::Color32| [c.r(), c.g(), c.b()];
+    let (caption, border) = theme::window_frame();
+    window::style(hwnd, theme::is_light(), rgb(caption), rgb(border));
+}
+
 /// 導覽到檔案時改為開啟所在資料夾並選取它。
 fn split_file(loc: Location) -> (Location, Option<PathBuf>) {
     if let Location::Path(p) = &loc
@@ -1513,17 +1951,39 @@ impl eframe::App for App {
             d.step(&ctx, &self.st, &mut out);
         }
 
+        // Ctrl 加減號是 egui 自己處理的，把結果記回設定
+        let zoom = (ctx.zoom_factor() * 100.0).round() as u16;
+        if zoom != self.applied.zoom && self.st.settings.zoom == self.applied.zoom {
+            (self.st.settings.zoom, self.applied.zoom) = (zoom, zoom);
+        }
+
         self.poll(&ctx);
+        self.st.update.poll(self.st.settings.update);
+        let plain = self.st.tool.as_ref().is_some_and(|t| t.trusted());
+        let look = self.st.host.look(&self.st.settings.look, plain);
+        if look != self.look {
+            restyle(&ctx, self.st.hwnd, &look, window::system_is_light());
+            self.look = look.clone();
+            ctx.request_repaint();
+        }
+        if look.whole {
+            self.st.backdrop.paint(root, root.max_rect(), &look);
+        }
         self.st.icons.begin_frame(&ctx);
         self.shortcuts(&ctx, &mut out);
 
         ui::chrome::show_top(root, &mut self.st, &mut out);
         ui::chrome::show_status(root, &mut self.st, &mut out);
-        let edge = ui::sidebar::show(root, &mut self.st, &mut out);
+        let edge = self.st.settings.sidebar.then(|| ui::sidebar::show(root, &mut self.st, &mut out));
         if self.st.settings.details_pane {
             ui::details_pane::show(root, &mut self.st, &mut out);
         }
-        CentralPanel::default().frame(Frame::NONE.fill(theme::c().bg)).show(root, |ui| {
+        ui::addons::side(root, &mut self.st, &mut out);
+        CentralPanel::default().frame(Frame::NONE).show(root, |ui| {
+            if !look.whole {
+                self.st.backdrop.paint(ui, ui.max_rect(), &look);
+            }
+            ui.painter().rect_filled(ui.max_rect(), 0.0, theme::c().content);
             let searching = self.st.tab().search_active.is_some();
             match self.st.tab().location {
                 Location::Home if !searching => ui::home::show_home(ui, &mut self.st, &mut out),
@@ -1531,10 +1991,14 @@ impl eframe::App for App {
                 _ => ui::files::show(ui, &mut self.st, &mut out),
             }
         });
-        ui::sidebar::draw_edge(root, edge);
+        if let Some(e) = edge {
+            ui::sidebar::draw_edge(root, e);
+        }
+        ui::addons::windows(&ctx, &mut self.st, &mut out);
         if self.st.preview.is_some() {
             ui::preview::show(&ctx, &mut self.st, &mut out);
         }
+        make_room(&ctx, self.st.tool.is_some(), &mut self.tool_shown, &mut self.st.context_menu);
         if self.st.tool.is_some() {
             ui::tools::show(&ctx, &mut self.st, &mut out);
         }
@@ -1548,8 +2012,8 @@ impl eframe::App for App {
         if self.external.as_ref().is_some_and(|d| d.dropped)
             && let Some(Action::DropFiles { paths, dest, copy }) = out.iter().find(|a| matches!(a, Action::DropFiles { .. }))
         {
-            let verb = if *copy { "複製" } else { "移動" };
-            let text = format!("{verb} {} 個項目到「{}」", paths.len(), places::display_name(dest));
+            let (n, to) = (paths.len(), places::display_name(dest));
+            let text = if *copy { trf!("複製 {} 個項目到「{}」", n, to) } else { trf!("移動 {} 個項目到「{}」", n, to) };
             self.toast(&ctx, text, false);
         }
 
@@ -1559,6 +2023,7 @@ impl eframe::App for App {
         for a in out {
             self.apply(&ctx, a);
         }
+        self.apply_settings(&ctx);
 
         if let Some(t) = self.native_menu.take() {
             let dir = self.current_dir();
@@ -1577,23 +2042,50 @@ impl eframe::App for App {
             }
             self.sync_clipboard();
         }
-        if let Some(p) = self.drag_out.take()
-            && ops::drag_out(&p, !p.iter().any(|p| self.is_guarded(p)))
-        {
-            self.start_load(&ctx, true);
+        if let Some(p) = self.drag_out.take() {
+            match ops::drag_out(self.st.hwnd, &p, !p.iter().any(|p| self.is_guarded(p))) {
+                Ok(true) => self.start_load(&ctx, true),
+                Ok(false) => {}
+                Err(m) => self.toast(&ctx, m, true),
+            }
         }
 
-        if self.st.settings != self.saved_settings && !ctx.input(|i| i.pointer.any_down()) {
-            self.st.settings.save_changes(&self.saved_settings);
-            self.saved_settings = self.st.settings.clone();
+        if self.st.settings != self.saved_settings
+            && !ctx.input(|i| i.pointer.any_down())
+            && self.save_retry.is_none_or(|(t, n)| t.elapsed() > SAVE_RETRY[n])
+        {
+            // 存不進去的話過一會再試；每個 frame 都試會卡住畫面
+            if self.st.settings.save_changes(&self.saved_settings) {
+                (self.saved_settings, self.save_retry) = (self.st.settings.clone(), None);
+            } else {
+                let n = self.save_retry.map_or(0, |(_, n)| (n + 1).min(SAVE_RETRY.len() - 1));
+                if self.save_retry.is_none() {
+                    self.toast(&ctx, not_saved(), true);
+                }
+                self.save_retry = Some((Instant::now(), n));
+                ctx.request_repaint_after(SAVE_RETRY[n]);
+            }
         }
         let title = self.st.tab().title();
         ctx.send_viewport_cmd_title(&title);
     }
 
-    fn clear_color(&self, _v: &egui::Visuals) -> [f32; 4] {
-        theme::c().bg.to_normalized_gamma_f32()
+    fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        self.st.host.shutdown();
     }
+
+    fn clear_color(&self, _v: &egui::Visuals) -> [f32; 4] {
+        theme::c().base.to_normalized_gamma_f32()
+    }
+}
+
+/// 設定之類的視窗打開時收起所有選單，否則會疊在一起。
+fn make_room(ctx: &Context, open: bool, shown: &mut bool, menu: &mut Option<ContextMenu>) {
+    if open && !*shown {
+        *menu = None;
+        egui::Popup::close_all(ctx);
+    }
+    *shown = open;
 }
 
 trait TitleExt {
@@ -1610,3 +2102,41 @@ impl TitleExt for Context {
     }
 }
 
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_tool_closes_menus() {
+        let ctx = Context::default();
+        let menu = || Some(ContextMenu { pos: egui::Pos2::ZERO, target: MenuTarget::Background, opened_frame: 0 });
+        let (mut shown, mut m) = (false, menu());
+        make_room(&ctx, false, &mut shown, &mut m);
+        assert!(m.is_some());
+        egui::Popup::open_id(&ctx, Id::unique("p"));
+        make_room(&ctx, true, &mut shown, &mut m);
+        assert!(m.is_none() && !egui::Popup::is_any_open(&ctx));
+        // 視窗自己的下拉選單不受影響
+        egui::Popup::open_id(&ctx, Id::unique("p"));
+        make_room(&ctx, true, &mut shown, &mut m);
+        assert!(egui::Popup::is_any_open(&ctx));
+    }
+
+    #[test]
+    fn nothing_follows_a_failed_plan() {
+        let steps = vec![
+            Step::CopyText("t".into()),
+            Step::OpenUrl("https://example.com".into()),
+            Step::Open("a.txt".into()),
+            Step::Run("x.exe".into(), vec![]),
+        ];
+        let next = |steps: &[Step]| AfterPlan { name: "n".into(), idle: false, steps: steps.to_vec(), text: "完成".into(), folder: None };
+        let (p, why) = next(&steps).settle(false);
+        assert!(p.steps.is_empty() && p.text.is_empty() && why.is_some());
+        // 沒有略過任何事時，檔案操作自己的錯誤訊息就夠了
+        let (p, why) = next(&[]).settle(false);
+        assert!(p.text.is_empty() && why.is_none());
+        let (p, why) = next(&steps).settle(true);
+        assert_eq!((p.steps, p.text.as_str(), why), (steps, "完成", None));
+    }
+}

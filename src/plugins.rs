@@ -1,4 +1,4 @@
-//! 右下角齒輪裡的「插件」：每一項都能單獨開關。
+//! 右下角拼圖裡的內建插件：每一項都能單獨開關。
 
 use crate::theme::g;
 
@@ -58,31 +58,31 @@ impl Plugin {
 
     pub fn name(self) -> &'static str {
         match self {
-            Plugin::QuickLook => "快速預覽",
-            Plugin::Palette => "命令面板",
-            Plugin::Shelf => "暫存籃",
-            Plugin::Tags => "顏色標籤",
-            Plugin::BatchRename => "批次重新命名",
-            Plugin::FolderSize => "資料夾大小",
-            Plugin::DiskMap => "空間分析",
-            Plugin::Duplicates => "尋找重複檔案",
-            Plugin::Checksum => "檔案雜湊值",
-            Plugin::RestoreTabs => "還原上次的分頁",
+            Plugin::QuickLook => tr!("快速預覽"),
+            Plugin::Palette => tr!("命令面板"),
+            Plugin::Shelf => tr!("暫存籃"),
+            Plugin::Tags => tr!("顏色標籤"),
+            Plugin::BatchRename => tr!("批次重新命名"),
+            Plugin::FolderSize => tr!("資料夾大小"),
+            Plugin::DiskMap => tr!("空間分析"),
+            Plugin::Duplicates => tr!("尋找重複檔案"),
+            Plugin::Checksum => tr!("檔案雜湊值"),
+            Plugin::RestoreTabs => tr!("還原上次的分頁"),
         }
     }
 
     pub fn about(self) -> &'static str {
         match self {
-            Plugin::QuickLook => "選取檔案後按空白鍵，不開程式就看內容",
-            Plugin::Palette => "Ctrl+Shift+P，打幾個字就能執行指令",
-            Plugin::Shelf => "從各處收集檔案，再一次複製或移動",
-            Plugin::Tags => "右鍵替檔案和資料夾標上顏色",
-            Plugin::BatchRename => "選取多個項目，一次取代文字或編號",
-            Plugin::FolderSize => "「大小」欄位也列出資料夾（會讀取子資料夾）",
-            Plugin::DiskMap => "用方塊圖看是什麼佔用了空間",
-            Plugin::Duplicates => "比對內容，找出目前資料夾裡的重複檔案",
-            Plugin::Checksum => "計算 MD5、SHA-1、SHA-256 並比對",
-            Plugin::RestoreTabs => "啟動時打開上次關閉時的所有分頁",
+            Plugin::QuickLook => tr!("選取檔案後按空白鍵，不開程式就看內容"),
+            Plugin::Palette => tr!("Ctrl+Shift+P，打幾個字就能執行指令"),
+            Plugin::Shelf => tr!("從各處收集檔案，再一次複製或移動"),
+            Plugin::Tags => tr!("右鍵替檔案和資料夾標上顏色"),
+            Plugin::BatchRename => tr!("選取多個項目，一次取代文字或編號"),
+            Plugin::FolderSize => tr!("「大小」欄位也列出資料夾（會讀取子資料夾）"),
+            Plugin::DiskMap => tr!("用方塊圖看是什麼佔用了空間"),
+            Plugin::Duplicates => tr!("比對內容，找出目前資料夾裡的重複檔案"),
+            Plugin::Checksum => tr!("計算 MD5、SHA-1、SHA-256 並比對"),
+            Plugin::RestoreTabs => tr!("啟動時開啟上次關閉時的所有分頁"),
         }
     }
 
@@ -101,7 +101,7 @@ impl Plugin {
         }
     }
 
-    /// 可以從齒輪直接打開的視窗
+    /// 可以從拼圖選單直接打開的視窗
     pub fn tool(self) -> Option<Tool> {
         match self {
             Plugin::Palette => Some(Tool::Palette),

@@ -212,7 +212,7 @@ fn header(ui: &mut Ui, title: &str, out: &mut Vec<Action>) {
             ui.painter().rect_filled(r, 4.0, theme::c().hover);
         }
         ui.painter().text(r.center(), Align2::CENTER_CENTER, g::CLOSE, theme::glyph(10.0), theme::c().text);
-        if resp.on_hover_text("關閉詳細資料窗格 (Alt+P)").clicked() {
+        if resp.on_hover_text(tr!("關閉詳細資料窗格 (Alt+P)")).clicked() {
             out.push(Action::ToggleDetailsPane);
         }
     });
@@ -220,7 +220,7 @@ fn header(ui: &mut Ui, title: &str, out: &mut Vec<Action>) {
 }
 
 fn no_selection(ui: &mut Ui, st: &mut AppState, out: &mut Vec<Action>) {
-    header(ui, "詳細資料", out);
+    header(ui, tr!("詳細資料"), out);
     let ppp = ui.ctx().pixels_per_point();
     let tab = st.tab();
     let (loc, title) = (tab.location.clone(), tab.title());
@@ -244,9 +244,9 @@ fn no_selection(ui: &mut Ui, st: &mut AppState, out: &mut Vec<Action>) {
     paint_icon(ui, Rect::from_center_size(r.center(), Vec2::splat(96.0)), tex, glyph, 1.0);
     ui.add_space(8.0);
     title_text(ui, &title);
-    dim_text(ui, &if loading && count == 0 { "正在載入…".to_owned() } else { format!("{count} 個項目") });
+    dim_text(ui, &if loading && count == 0 { tr!("正在載入…").to_owned() } else { trf!("{} 個項目", count) });
     ui.add_space(16.0);
-    dim_text(ui, "選取單一檔案以取得更多資訊。");
+    dim_text(ui, tr!("選取單一檔案以取得更多資訊。"));
 }
 
 fn missing(ui: &mut Ui, st: &AppState, sum: &Summary, out: &mut Vec<Action>) {
@@ -256,9 +256,9 @@ fn missing(ui: &mut Ui, st: &AppState, sum: &Summary, out: &mut Vec<Action>) {
     title_text(ui, &known.unwrap_or_else(|| places::display_name(&p)));
     ui.add_space(8.0);
     if !sum.pending {
-        dim_text(ui, "找不到這個項目。它可能已被移動、重新命名或刪除。");
+        dim_text(ui, tr!("找不到這個項目。它可能已被移動、重新命名或刪除。"));
         ui.add_space(12.0);
-        property(ui, "檔案位置", &p.parent().map(|d| d.display().to_string()).unwrap_or_default());
+        property(ui, tr!("檔案位置"), &p.parent().map(|d| d.display().to_string()).unwrap_or_default());
     }
 }
 
@@ -273,19 +273,19 @@ fn single(ui: &mut Ui, st: &mut AppState, e: &Entry, out: &mut Vec<Action>) {
     buttons(ui, 1, zipfs::inside(&e.path).is_some(), || vec![e.path.clone()], out);
 
     ui.add_space(16.0);
-    section(ui, "詳細資料");
+    section(ui, tr!("詳細資料"));
     let content = probe_content(ui.ctx(), e);
     if !e.type_name.is_empty() {
-        property(ui, "類型", &e.type_name);
+        property(ui, tr!("類型"), &e.type_name);
     }
     if let Some(d) = &e.drive {
         if !d.filesystem.is_empty() {
-            property(ui, "檔案系統", &d.filesystem);
+            property(ui, tr!("檔案系統"), &d.filesystem);
         }
         if d.total > 0 {
-            property(ui, "已使用", &format_size(d.total.saturating_sub(d.free)));
-            property(ui, "可用空間", &format_size(d.free));
-            property(ui, "容量", &format_size(d.total));
+            property(ui, tr!("已使用"), &format_size(d.total.saturating_sub(d.free)));
+            property(ui, tr!("可用空間"), &format_size(d.free));
+            property(ui, tr!("容量"), &format_size(d.total));
             ui.add_space(6.0);
             let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), 14.0), Sense::hover());
             capacity_bar(ui, r, d);
@@ -295,27 +295,27 @@ fn single(ui: &mut Ui, st: &mut AppState, e: &Entry, out: &mut Vec<Action>) {
         return;
     }
     if let Some(s) = e.size {
-        property(ui, "大小", &format_size(s));
+        property(ui, tr!("大小"), &format_size(s));
     }
     if let Some(Content { dims: Some((w, h)), .. }) = content.as_deref() {
-        property(ui, "尺寸", &format!("{w} x {h}"));
+        property(ui, tr!("尺寸"), &format!("{w} x {h}"));
     }
     if let Some(d) = e.path.parent() {
-        property(ui, "檔案位置", &d.display().to_string());
+        property(ui, tr!("檔案位置"), &d.display().to_string());
     }
     if let Some(t) = e.modified {
-        property(ui, "修改日期", &format_date(t));
+        property(ui, tr!("修改日期"), &format_date(t));
     }
     if let Some(t) = e.created {
-        property(ui, "建立日期", &format_date(t));
+        property(ui, tr!("建立日期"), &format_date(t));
     }
     let Some(c) = content else { return };
     if c.cloud {
         ui.add_space(12.0);
-        dim_text(ui, "這個檔案只存在雲端，下載後才能預覽內容。");
+        dim_text(ui, tr!("這個檔案只存在雲端，下載後才能預覽內容。"));
     } else if let Some(t) = &c.text {
         ui.add_space(16.0);
-        section(ui, "預覽");
+        section(ui, tr!("預覽"));
         text_preview(ui, t);
     }
 }
@@ -333,29 +333,29 @@ fn multiple(ui: &mut Ui, st: &mut AppState, sum: &Summary, out: &mut Vec<Action>
         paint_icon(ui, r, tex, fallback_glyph(e), 1.0 - 0.3 * k as f32);
     }
     ui.add_space(12.0);
-    title_text(ui, &format!("已選取 {} 個項目", sum.count));
+    title_text(ui, &trf!("已選取 {} 個項目", sum.count));
     ui.add_space(12.0);
     let st = &*st;
     let in_zip = matches!(st.tab().location, Location::Zip { .. });
     buttons(ui, sum.count, in_zip, || st.tab().selected_paths(), out);
 
     ui.add_space(16.0);
-    section(ui, "詳細資料");
+    section(ui, tr!("詳細資料"));
     let mut parts = Vec::new();
     if sum.files > 0 {
-        parts.push(format!("{} 個檔案", sum.files));
+        parts.push(trf!("{} 個檔案", sum.files));
     }
     if sum.folders > 0 {
-        parts.push(format!("{} 個資料夾", sum.folders));
+        parts.push(trf!("{} 個資料夾", sum.folders));
     }
     if !parts.is_empty() {
-        property(ui, "內容", &parts.join("，"));
+        property(ui, tr!("內容##資料夾裡有什麼"), &parts.join(tr!("，")));
     }
     if sum.pending {
-        property(ui, "總大小", "正在計算…");
+        property(ui, tr!("總大小"), tr!("正在計算…"));
     } else if sum.files > 0 {
-        let note = if sum.folders > 0 { "（不含資料夾）" } else { "" };
-        property(ui, "總大小", &format!("{}{note}", format_size(sum.bytes)));
+        let note = if sum.folders > 0 { tr!("（不含資料夾）") } else { "" };
+        property(ui, tr!("總大小"), &format!("{}{note}", format_size(sum.bytes)));
     }
 }
 
@@ -372,19 +372,32 @@ fn section(ui: &mut Ui, s: &str) {
     ui.add_space(4.0);
 }
 
+/// 最常見的幾個標籤裡最寬的，讓各列的值對齊
+fn label_column(ctx: &egui::Context) -> f32 {
+    let labels = [tr!("檔案位置"), tr!("修改日期"), tr!("建立日期"), tr!("可用空間")];
+    let width = |s: &str| ctx.fonts_mut(|f| f.layout_no_wrap(s.to_owned(), theme::body(), egui::Color32::WHITE).size().x);
+    labels.into_iter().map(width).fold(0.0, f32::max) + 12.0
+}
+
 fn property(ui: &mut Ui, label: &str, value: &str) {
     const LABEL_W: f32 = 72.0;
     let w = ui.available_width();
+    let name = {
+        let mut job = egui::text::LayoutJob::simple_singleline(label.to_owned(), theme::body(), theme::c().text_dim);
+        job.wrap = egui::text::TextWrapping::truncate_at_width(w * 0.45);
+        ui.painter().layout_job(job)
+    };
+    let label_w = label_column(ui.ctx()).min(w * 0.45 + 8.0).max(LABEL_W).max(name.size().x + 8.0);
     let galley = {
         let mut job =
-            egui::text::LayoutJob::simple(value.to_owned(), theme::body(), theme::c().text, (w - LABEL_W).max(40.0));
+            egui::text::LayoutJob::simple(value.to_owned(), theme::body(), theme::c().text, (w - label_w).max(40.0));
         // 路徑沒有空白可斷行
         job.wrap.break_anywhere = true;
         ui.painter().layout_job(job)
     };
     let (r, _) = ui.allocate_exact_size(vec2(w, galley.size().y.max(16.0) + 6.0), Sense::hover());
-    ui.painter().text(pos2(r.left(), r.top() + 3.0), Align2::LEFT_TOP, label, theme::body(), theme::c().text_dim);
-    ui.painter().galley(pos2(r.left() + LABEL_W, r.top() + 3.0), galley, theme::c().text);
+    ui.painter().galley(pos2(r.left(), r.top() + 3.0), name, theme::c().text_dim);
+    ui.painter().galley(pos2(r.left() + label_w, r.top() + 3.0), galley, theme::c().text);
 }
 
 fn fallback_glyph(e: &Entry) -> &'static str {
@@ -419,12 +432,15 @@ fn buttons(ui: &mut Ui, count: usize, in_zip: bool, paths: impl Fn() -> Vec<Path
     let bw = ((w - 12.0) / 4.0).floor();
     ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing.x = 4.0;
-        for (glyph, label, enabled) in [
-            (g::OPEN, "開啟", count <= MAX_OPEN),
-            (g::SHARE, "分享", !in_zip),
-            (g::LINK, "複製路徑", true),
-            (g::PROPERTIES, "內容", !in_zip),
-        ] {
+        for (k, (glyph, label, enabled)) in [
+            (g::OPEN, tr!("開啟"), count <= MAX_OPEN),
+            (g::SHARE, tr!("分享"), !in_zip),
+            (g::LINK, tr!("複製路徑"), true),
+            (g::PROPERTIES, tr!("內容"), !in_zip),
+        ]
+        .into_iter()
+        .enumerate()
+        {
             let sense = if enabled { Sense::click() } else { Sense::hover() };
             let (r, resp) = ui.allocate_exact_size(vec2(bw, 52.0), sense);
             let fill = match (enabled && resp.hovered(), resp.is_pointer_button_down_on()) {
@@ -444,10 +460,10 @@ fn buttons(ui: &mut Ui, count: usize, in_zip: bool, paths: impl Fn() -> Vec<Path
             let t = Rect::from_center_size(pos2(r.center().x, r.top() + 38.0), vec2(bw - 4.0, 16.0));
             text_clipped(ui, t, Align2::CENTER_CENTER, label, theme::small(), color);
             if enabled && resp.clicked() {
-                out.push(match label {
-                    "開啟" => Action::Open(paths()),
-                    "分享" => Action::Share,
-                    "複製路徑" => Action::CopyPathText,
+                out.push(match k {
+                    0 => Action::Open(paths()),
+                    1 => Action::Share,
+                    2 => Action::CopyPathText,
                     _ => Action::Properties(paths()),
                 });
             }
@@ -642,7 +658,7 @@ fn read_stat(p: &Path) -> Option<FileStat> {
         size: m.len(),
         modified: m.modified().ok(),
         created: m.created().ok(),
-        type_name: if m.is_dir() { "檔案資料夾".into() } else { type_name(p) },
+        type_name: if m.is_dir() { tr!("檔案資料夾").into() } else { type_name(p) },
     })
 }
 
@@ -664,8 +680,8 @@ pub(super) fn type_name(p: &Path) -> String {
     let len = name.iter().position(|&c| c == 0).unwrap_or(name.len());
     match String::from_utf16_lossy(&name[..len]) {
         s if ok != 0 && !s.is_empty() => s,
-        _ if ext.is_empty() => "檔案".into(),
-        _ => format!("{} 檔案", ext.to_uppercase()),
+        _ if ext.is_empty() => tr!("檔案").into(),
+        _ => trf!("{} 檔案", ext.to_uppercase()),
     }
 }
 

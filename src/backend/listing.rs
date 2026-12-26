@@ -124,7 +124,7 @@ fn spawn_loader(ctx: &Context, work: impl FnOnce(&mut Batcher) -> Result<(), Str
 pub fn list(loc: &Location, ctx: &Context) -> Loader {
     let loc = loc.clone();
     spawn_loader(ctx, move |out| match loc {
-        Location::Path(p) if places::wsl_missing(&p) => Err("這台電腦沒有安裝 Windows 子系統 Linux 版。".into()),
+        Location::Path(p) if places::wsl_missing(&p) => Err(tr!("這台電腦沒有安裝 Windows 子系統 Linux 版。").into()),
         Location::Path(p) if is_server_root(&p) => list_shell(places::ShellRoot::Server(p), out),
         Location::Path(p) => list_dir(&p, out),
         Location::Zip { file, inner } => zipfs::list(&file, &inner, |e| {
@@ -326,15 +326,19 @@ pub(super) fn lower_ext(name: &std::ffi::OsStr) -> String {
 /// 類型說明，每個副檔名只問 Shell 一次。
 pub(super) fn type_name(ext: &str, folder: bool) -> String {
     static CACHE: LazyLock<Mutex<HashMap<String, String>>> = LazyLock::new(Default::default);
+    // 使用者選了別的語言時，Windows 給的說明會夾雜兩種語言
+    if folder && crate::i18n::differs() {
+        return tr!("檔案資料夾").to_owned();
+    }
     // `/` 不可能出現在副檔名裡，拿來當資料夾的鍵
     let key = if folder { "/" } else { ext };
     if let Some(s) = lock(&CACHE).get(key) {
         return s.clone();
     }
     let fallback = || match (folder, ext) {
-        (true, _) => "檔案資料夾".to_owned(),
-        (_, "") => "檔案".to_owned(),
-        _ => format!("{} 檔案", ext.to_uppercase()),
+        (true, _) => tr!("檔案資料夾").to_owned(),
+        (_, "") => tr!("檔案").to_owned(),
+        _ => trf!("{} 檔案", ext.to_uppercase()),
     };
     // 雜湊之類的超長「副檔名」不會有登錄類型，也不值得快取
     if ext.len() > 24 {
@@ -372,22 +376,22 @@ pub(super) fn friendly_error(e: &windows::core::Error, p: &Path) -> String {
     let code = e.code().0 as u32;
     // 只有 FACILITY_WIN32 的低 16 位元才是 Win32 錯誤碼
     match if code >> 16 == 0x8007 { code & 0xFFFF } else { 0 } {
-        2 | 3 => format!("找不到「{shown}」。它可能已被移動、重新命名或刪除。"),
-        5 => format!("您沒有存取「{shown}」的權限。"),
-        15 => format!("找不到磁碟機「{shown}」。"),
-        21 | 1112 => format!("「{shown}」尚未就緒，請插入磁片或媒體。"),
-        1005 => format!("「{shown}」沒有可辨識的檔案系統，可能需要格式化。"),
-        32 | 33 => format!("「{shown}」正由另一個程式使用中。"),
-        53 | 67 | 1203 | 1222 | 1231 => format!("找不到網路位置「{shown}」。請檢查名稱與網路連線。"),
-        64 | 121 | 1236 => format!("與「{shown}」的網路連線已中斷。"),
-        86 | 1326 => format!("登入「{shown}」的使用者名稱或密碼不正確。"),
-        267 => format!("「{shown}」不是資料夾。"),
-        1920 => format!("系統無法存取「{shown}」。"),
+        2 | 3 => trf!("找不到「{}」。它可能已被移動、重新命名或刪除。", shown),
+        5 => trf!("您沒有存取「{}」的權限。", shown),
+        15 => trf!("找不到磁碟機「{}」。", shown),
+        21 | 1112 => trf!("「{}」尚未就緒，請插入磁片或媒體。", shown),
+        1005 => trf!("「{}」沒有可辨識的檔案系統，可能需要格式化。", shown),
+        32 | 33 => trf!("「{}」正由另一個程式使用中。", shown),
+        53 | 67 | 1203 | 1222 | 1231 => trf!("找不到網路位置「{}」。請檢查名稱與網路連線。", shown),
+        64 | 121 | 1236 => trf!("與「{}」的網路連線已中斷。", shown),
+        86 | 1326 => trf!("登入「{}」的使用者名稱或密碼不正確。", shown),
+        267 => trf!("「{}」不是資料夾。", shown),
+        1920 => trf!("系統無法存取「{}」。", shown),
         // Shell 連不上伺服器時常只給 E_FAIL
         _ if code == 0x8000_4005 && is_server_root(p) => {
-            format!("找不到網路位置「{shown}」。請檢查名稱與網路連線。")
+            trf!("找不到網路位置「{}」。請檢查名稱與網路連線。", shown)
         }
-        _ => format!("無法開啟「{shown}」：{}", e.message().trim()),
+        _ => trf!("無法開啟「{}」：{}", shown, e.message().trim()),
     }
 }
 
@@ -727,9 +731,9 @@ pub fn arrange(entries: &[Entry], a: &Arrange) -> (Vec<usize>, Vec<Group>) {
             if last != Some(r.group) {
                 last = Some(r.group);
                 let label = match by {
-                    SortKey::Name => NAME_GROUPS[r.group as usize].to_owned(),
-                    SortKey::Modified | SortKey::Created => DATE_GROUPS[r.group as usize].to_owned(),
-                    SortKey::Size => SIZE_GROUPS[r.group as usize].to_owned(),
+                    SortKey::Name => crate::i18n::tr(NAME_GROUPS[r.group as usize]).to_owned(),
+                    SortKey::Modified | SortKey::Created => crate::i18n::tr(DATE_GROUPS[r.group as usize]).to_owned(),
+                    SortKey::Size => crate::i18n::tr(SIZE_GROUPS[r.group as usize]).to_owned(),
                     SortKey::Type => entries[r.idx].type_name.clone(),
                 };
                 groups.push(Group { label, start: i, end: i });
@@ -742,7 +746,7 @@ pub fn arrange(entries: &[Entry], a: &Arrange) -> (Vec<usize>, Vec<Group>) {
     (rows.into_iter().map(|r| r.idx).collect(), groups)
 }
 
-const NAME_GROUPS: [&str; 5] = ["0 - 9", "A - H", "I - P", "Q - Z", "其他"];
+const NAME_GROUPS: [&str; 5] = ["0 - 9", "A - H", "I - P", "Q - Z", mark!("其他")];
 fn name_group(name: &str) -> u32 {
     match name.chars().next().map(|c| c.to_ascii_uppercase()) {
         Some('0'..='9') => 0,
@@ -754,13 +758,13 @@ fn name_group(name: &str) -> u32 {
 }
 
 const SIZE_GROUPS: [&str; 7] = [
-    "未指定",
-    "空白 (0 KB)",
-    "微小 (0 - 16 KB)",
-    "小 (16 KB - 1 MB)",
-    "中 (1 - 128 MB)",
-    "大 (128 MB - 1 GB)",
-    "巨大 (> 1 GB)",
+    mark!("未指定"),
+    mark!("空白 (0 KB)"),
+    mark!("微小 (0 - 16 KB)"),
+    mark!("小 (16 KB - 1 MB)"),
+    mark!("中 (1 - 128 MB)"),
+    mark!("大 (128 MB - 1 GB)"),
+    mark!("巨大 (> 1 GB)"),
 ];
 fn size_group(size: Option<u64>) -> u32 {
     const KB: u64 = 1 << 10;
@@ -776,7 +780,7 @@ fn size_group(size: Option<u64>) -> u32 {
 }
 
 const DATE_GROUPS: [&str; 10] =
-    ["未來", "今天", "昨天", "本週稍早", "上週", "本月稍早", "上個月", "今年稍早", "很久以前", "未指定"];
+    [mark!("未來"), mark!("今天"), mark!("昨天"), mark!("本週稍早"), mark!("上週"), mark!("本月稍早"), mark!("上個月"), mark!("今年稍早"), mark!("很久以前"), mark!("未指定")];
 
 /// 各日期群組的起點（UTC）。先算好邊界，就不必逐項轉換成本地時間。
 struct DayBounds([u64; 8]);
@@ -891,7 +895,7 @@ fn category_of_ext(ext: &str) -> FileCategory {
 /// 「1.23 MB」樣式（狀態列、詳細資料窗格）
 pub fn format_size(bytes: u64) -> String {
     if bytes < 1024 {
-        return format!("{bytes} 個位元組");
+        return trf!("{} 個位元組", bytes);
     }
     let (mut unit, mut shift) = ("KB", 10);
     for (u, s) in [("MB", 20), ("GB", 30), ("TB", 40), ("PB", 50), ("EB", 60)] {
@@ -946,12 +950,33 @@ fn to_local(t: SystemTime) -> Option<SYSTEMTIME> {
     Some(local)
 }
 
-/// 本地時間「2026/12/25 下午 07:38」
+/// 日期改寫成「2026-12-25 19:38」
+static ISO_DATE: AtomicBool = AtomicBool::new(false);
+
+pub fn set_iso_date(on: bool) {
+    ISO_DATE.store(on, Ordering::Relaxed);
+}
+
+/// 不受設定影響的固定寫法，給自訂插件用
+pub fn iso_date(t: SystemTime) -> String {
+    let date = |l: SYSTEMTIME| format!("{:04}-{:02}-{:02} {:02}:{:02}", l.wYear, l.wMonth, l.wDay, l.wHour, l.wMinute);
+    to_local(t).map(date).unwrap_or_default()
+}
+
+/// 今天的日期「2026-12-25」
+pub fn today() -> String {
+    iso_date(SystemTime::now()).chars().take(10).collect()
+}
+
+/// 本地時間「2026/12/25 下午 07:38」，寫法跟著語言
 pub fn format_date(t: SystemTime) -> String {
     let Some(l) = to_local(t) else { return String::new() };
-    let half = if l.wHour < 12 { "上午" } else { "下午" };
+    if ISO_DATE.load(Ordering::Relaxed) {
+        return iso_date(t);
+    }
+    let half = if l.wHour < 12 { tr!("上午") } else { tr!("下午") };
     let hour = if l.wHour % 12 == 0 { 12 } else { l.wHour % 12 };
-    format!("{}/{}/{} {half} {hour:02}:{:02}", l.wYear, l.wMonth, l.wDay, l.wMinute)
+    trf!("{}/{}/{} {} {}:{}", l.wYear, l.wMonth, l.wDay, half, format!("{hour:02}"), format!("{:02}", l.wMinute))
 }
 
 // ───────────── 監看 ─────────────

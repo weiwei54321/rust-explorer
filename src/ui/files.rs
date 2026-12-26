@@ -434,11 +434,11 @@ enum Col {
 impl Col {
     fn label(self) -> &'static str {
         match self {
-            Col::Name => "名稱",
-            Col::Folder => "資料夾路徑",
-            Col::Modified => "修改日期",
-            Col::Type => "類型",
-            Col::Size => "大小",
+            Col::Name => tr!("名稱"),
+            Col::Folder => tr!("資料夾路徑"),
+            Col::Modified => tr!("修改日期"),
+            Col::Type => tr!("類型"),
+            Col::Size => tr!("大小"),
         }
     }
     fn sort(self) -> Option<SortKey> {
@@ -666,16 +666,16 @@ fn wrapped(ui: &Ui, name: &str, width: f32) -> Vec<String> {
 }
 
 /// 檢視的儲存格大小與間距
-fn cell_of(view: ViewMode, avail: f32, details_w: f32, list_w: f32, checkboxes: bool) -> (Vec2, Vec2) {
+fn cell_of(view: ViewMode, avail: f32, details_w: f32, list_w: f32, checkboxes: bool, extra: f32) -> (Vec2, Vec2) {
     let icons = |s: f32| {
         let w = (s + 24.0).max(100.0);
         (vec2(w, 6.0 + s + 5.0 + NAME_LINES as f32 * LINE_H + 5.0), vec2(6.0, 4.0))
     };
     match view {
         ViewMode::ExtraLarge | ViewMode::Large | ViewMode::Medium => icons(view.icon_size()),
-        ViewMode::Small => (vec2(if checkboxes { 240.0 } else { 220.0 }, 24.0), vec2(4.0, 2.0)),
-        ViewMode::List => (vec2(list_w, 24.0), vec2(8.0, 2.0)),
-        ViewMode::Details => (vec2(details_w, ROW_H), Vec2::ZERO),
+        ViewMode::Small => (vec2(if checkboxes { 240.0 } else { 220.0 }, 24.0 + extra), vec2(4.0, 2.0)),
+        ViewMode::List => (vec2(list_w, 24.0 + extra), vec2(8.0, 2.0)),
+        ViewMode::Details => (vec2(details_w, ROW_H + extra), Vec2::ZERO),
         ViewMode::Tiles => (vec2(260.0, 62.0), vec2(6.0, 4.0)),
         ViewMode::Content => (vec2((avail - 2.0 * PAD).max(240.0), 56.0), Vec2::ZERO),
     }
@@ -750,7 +750,7 @@ fn frame(
     let cols = columns(searching);
     let details_w: f32 = cols.iter().map(|&c| fs.widths[c as usize]).sum();
     let list_w = if tab.view == ViewMode::List { list_width(ui, fs, tab, settings) } else { 0.0 };
-    let (cell, gap) = cell_of(tab.view, body.width(), details_w, list_w, settings.checkboxes);
+    let (cell, gap) = cell_of(tab.view, body.width(), details_w, list_w, settings.checkboxes, settings.density.extra());
     // scroll_to 指向收合群組中的項目時先展開
     let target = scroll_to.as_ref().and_then(|p| index_of(tab, p));
     if let Some(g) = target.and_then(|i| tab.groups.iter().find(|g| i >= g.start && i < g.end)) {
@@ -1141,7 +1141,9 @@ fn pointer(
     let ctrl = mods.ctrl || mods.command;
 
     // 按下
-    if pressed && (resp.is_pointer_button_down_on() || resp.clicked_by(PointerButton::Primary)) {
+    if pressed && super::echo_click(ctx) {
+        fs.press = None;
+    } else if pressed && (resp.is_pointer_button_down_on() || resp.clicked_by(PointerButton::Primary)) {
         fs.kbd = false;
         fs.typed.clear();
         fs.band = None;
@@ -1255,7 +1257,7 @@ fn pointer(
     if released {
         fs.band = None;
         if let Some(p) = fs.press.take().filter(|p| !p.done) {
-            release(fs, env, p, now, out);
+            release(ctx, fs, env, p, now, out);
         }
     } else if !down {
         // 放開事件可能被 OLE 拖放或系統選單吃掉
@@ -1299,7 +1301,7 @@ fn pointer(
 }
 
 /// 在同一個項目上按下並放開（沒有拖曳）。
-fn release(fs: &mut FilesState, env: &Env, p: Press, now: f64, out: &mut Vec<Action>) {
+fn release(ctx: &Context, fs: &mut FilesState, env: &Env, p: Press, now: f64, out: &mut Vec<Action>) {
     let Some(path) = p.item else {
         fs.click = None;
         return;
@@ -1307,6 +1309,13 @@ fn release(fs: &mut FilesState, env: &Env, p: Press, now: f64, out: &mut Vec<Act
     let tab = env.tab;
     let ctrl = p.mods.ctrl || p.mods.command;
     let is_dir = index_of(tab, &path).is_some_and(|i| tab.visible_entry(i).is_dir());
+    let one = env.settings.single_click && !ctrl && !p.mods.shift;
+    if one {
+        fs.click = None;
+        super::opened_by_click(ctx);
+        out.push(Action::Open(vec![path]));
+        return;
+    }
     if p.double && !p.mods.shift {
         let multi = fs.click.take().and_then(|c| c.multi);
         if ctrl && is_dir {
@@ -1328,7 +1337,7 @@ fn release(fs: &mut FilesState, env: &Env, p: Press, now: f64, out: &mut Vec<Act
         } else if p.before_count > 1 {
             multi = Some(tab.selected_paths());
             out.push(Action::Select(Selection::single(path.clone())));
-        } else if p.on_name && now - fs.unfocused_at > DOUBLE_CLICK {
+        } else if p.on_name && !env.settings.single_click && now - fs.unfocused_at > DOUBLE_CLICK {
             fs.rename_at = Some((path.clone(), now + DOUBLE_CLICK));
         }
     }
@@ -1486,7 +1495,7 @@ fn paint_item(
         // 小圖示旁邊放不下，疊在圖示右下角，外圈用背景色隔開
         let r = if size >= 32.0 { 5.0 } else { 3.5 };
         let at = icon_rect.right_bottom() - vec2(r * 0.6, r * 0.6);
-        p.circle_filled(at, r + 1.0, theme::c().bg);
+        p.circle_filled(at, r + 1.0, theme::c().base);
         p.circle_filled(at, r, tags::COLORS[c].1);
     }
 
@@ -1535,15 +1544,15 @@ fn paint_item(
                 let line = |rect: Rect| rect.translate(vec2(0.0, LINE_H + 2.0));
                 let sub = match &env.tab.search_active {
                     Some(_) => cell_text(e, Col::Folder, true),
-                    None => format!("類型: {}", e.type_name),
+                    None => trf!("類型: {}", e.type_name),
                 };
                 text_clipped(ui, line(parts.name), left, &sub, theme::body(), c1);
                 let right = Rect::from_min_max(pos2(parts.name.max.x + 16.0, parts.name.min.y), pos2(r.max.x - 12.0, parts.name.max.y));
                 if let Some(t) = e.modified {
-                    text_clipped(ui, right, left, &format!("修改日期: {}", format_date(t)), theme::body(), c1);
+                    text_clipped(ui, right, left, &trf!("修改日期: {}", format_date(t)), theme::body(), c1);
                 }
                 if let Some(s) = e.size.filter(|_| !e.is_dir()) {
-                    text_clipped(ui, line(right), left, &format!("大小: {}", format_size(s)), theme::body(), c1);
+                    text_clipped(ui, line(right), left, &trf!("大小: {}", format_size(s)), theme::body(), c1);
                 }
                 p.hline(r.x_range(), r.max.y - 0.5, Stroke::new(1.0, theme::c().line_soft));
             }
@@ -1563,7 +1572,7 @@ fn checkbox(p: &Painter, r: Rect, on: bool, hot: bool) {
         p.rect_filled(r, 3.0, theme::c().accent);
         p.text(r.center(), Align2::CENTER_CENTER, g::CHECK, theme::glyph(10.0), theme::c().on_accent);
     } else {
-        p.rect_filled(r, 3.0, theme::c().bg);
+        p.rect_filled(r, 3.0, theme::c().base);
         let c = if hot { theme::c().text } else { theme::c().scrollbar };
         p.rect_stroke(r, 3.0, Stroke::new(1.0, c), StrokeKind::Inside);
     }
@@ -1682,7 +1691,10 @@ fn rename_box(
 fn header(ui: &mut Ui, fs: &mut FilesState, env: &Env, rect: Rect, scroll_x: f32, out: &mut Vec<Action>) {
     let tab = env.tab;
     let painter = ui.painter_at(rect);
-    painter.rect_filled(rect, 0.0, theme::c().bg);
+    // 有背景圖片時底色是半透明的，內容區已經塗過一次
+    if theme::c().content.is_opaque() {
+        painter.rect_filled(rect, 0.0, theme::c().content);
+    }
     let mut x = rect.min.x + PAD - scroll_x;
     let check = env.settings.checkboxes;
     let mut grips = vec![];
@@ -1781,13 +1793,13 @@ fn messages(ui: &Ui, fs: &FilesState, tab: &Tab, body: Rect, now: f64) {
                 ui.ctx().request_repaint_after_secs((0.3 - waited) as f32 + 0.01);
                 return;
             }
-            if searching { "正在搜尋…" } else { "正在處理…" }
+            if searching { tr!("正在搜尋…") } else { tr!("正在處理…") }
         } else if !tab.entries.is_empty() && !tab.filter.is_empty() {
-            "沒有符合篩選條件的項目。"
+            tr!("沒有符合篩選條件的項目。")
         } else if searching {
-            "沒有符合搜尋條件的項目。"
+            tr!("沒有符合搜尋條件的項目。")
         } else {
-            "此資料夾是空的。"
+            tr!("此資料夾是空的。")
         };
         let mut job = egui::text::LayoutJob::simple(
             text.to_owned(),
@@ -1830,9 +1842,10 @@ fn drag_and_drop(
     };
     let (pos, released, mods) = ctx.input(|i| (i.pointer.latest_pos(), i.pointer.any_released(), i.modifiers));
     let window = ctx.content_rect();
-    let Some(p) = pos.filter(|p| window.contains(*p)) else {
+    let gone = fs.own_drag && !released && crate::backend::drop::leaving(ctx);
+    let Some(p) = pos.filter(|p| !gone && window.contains(*p)) else {
         if fs.own_drag && !released {
-            // 離開視窗：交給系統的 OLE 拖放
+            // 離開視窗，或上面疊著別的視窗：交給系統的 OLE 拖放
             out.push(Action::DragOut(paths.to_vec()));
             DragAndDrop::clear_payload(ctx);
             fs.own_drag = false;
@@ -1906,7 +1919,7 @@ fn drag_and_drop(
         lp.galley(b.min + vec2(5.0, 2.0), galley, theme::c().on_accent);
     }
     if let Some((_, name, copy)) = &drop {
-        let text = if *copy { format!("+ 複製到 {name}") } else { format!("→ 移動到 {name}") };
+        let text = if *copy { trf!("+ 複製到 {}", name) } else { trf!("→ 移動到 {}", name) };
         let w = lp.layout_no_wrap(text.clone(), theme::body(), theme::c().text).size().x + 16.0;
         let at = pos2((p.x + 14.0).min(window.max.x - w - 4.0), (p.y + 18.0).min(window.max.y - 34.0));
         bubble(&lp, at, &text, theme::c().text);
@@ -1948,13 +1961,13 @@ fn tooltip(ui: &Ui, fs: &FilesState, env: &Env, resp: &Response, body: Rect, off
         }
     }
     if !e.is_dir() {
-        lines.push(format!("類型: {}", e.type_name));
+        lines.push(trf!("類型: {}", e.type_name));
         if let Some(s) = e.size {
-            lines.push(format!("大小: {}", format_size(s)));
+            lines.push(trf!("大小: {}", format_size(s)));
         }
     }
     if let Some(t) = e.modified {
-        lines.push(format!("修改日期: {}", format_date(t)));
+        lines.push(trf!("修改日期: {}", format_date(t)));
     }
     egui::Tooltip::always_open(ctx.clone(), resp.layer_id, resp.id, p + vec2(12.0, 18.0)).show(|ui| {
         ui.set_max_width(360.0);

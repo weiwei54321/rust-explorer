@@ -128,7 +128,7 @@ pub fn show_home(ui: &mut Ui, st: &mut AppState, out: &mut Vec<Action>) {
         } else if places.quick.is_empty() {
             notes.push((
                 Rect::from_min_size(pos2(CARD_X + 8.0, y), vec2(width - CARD_X - 28.0, EMPTY_H)),
-                "您釘選或經常使用的資料夾會顯示在這裡。",
+                tr!("您釘選或經常使用的資料夾會顯示在這裡。"),
             ));
             y += EMPTY_H;
         } else {
@@ -161,9 +161,9 @@ pub fn show_home(ui: &mut Ui, st: &mut AppState, out: &mut Vec<Action>) {
             y = rows_y + items.len() as f32 * ROW_H + 6.0;
         } else if !state.list_closed {
             let text = match state.pill {
-                Pill::Recent => "您最近開啟的檔案會顯示在這裡。",
-                Pill::Favorites => "加入我的最愛的檔案會顯示在這裡。\n若要加入，請在檔案上按一下滑鼠右鍵，然後選取 [加入我的最愛]。",
-                Pill::Shared => "這裡還沒有分享的檔案。\n選取檔案後按一下工具列的 [分享]，即可傳送給其他人。",
+                Pill::Recent => tr!("您最近開啟的檔案會顯示在這裡。"),
+                Pill::Favorites => tr!("加入我的最愛的檔案會顯示在這裡。\n若要加入，請在檔案上按一下滑鼠右鍵，然後選取 [加入我的最愛]。"),
+                Pill::Shared => tr!("這裡還沒有分享的檔案。\n選取檔案後按一下工具列的 [分享]，即可傳送給其他人。"),
             };
             notes.push((Rect::from_min_size(pos2(CARD_X + 8.0, pills_y + 56.0), vec2(width - CARD_X - 28.0, EMPTY_H)), text));
             y = pills_y + 56.0 + EMPTY_H;
@@ -182,11 +182,11 @@ pub fn show_home(ui: &mut Ui, st: &mut AppState, out: &mut Vec<Action>) {
             }
         }
 
-        let page = Page { tab_id, origin, cells: &cells, sections: &sections, height: y, preview: settings.plugins.on(Plugin::QuickLook), previewing: preview.is_some() };
+        let page = Page { tab_id, origin, cells: &cells, sections: &sections, height: y, preview: settings.plugins.on(Plugin::QuickLook), previewing: preview.is_some(), single_click: settings.single_click };
         page.interact(ui, tab, context_menu.is_some() || tool.is_some(), out);
 
         // ── 標題 ──
-        if section_title(ui, origin, 0.0, "快速存取", state.quick_closed) {
+        if section_title(ui, origin, 0.0, tr!("快速存取"), state.quick_closed) {
             state.quick_closed ^= true;
         }
         let r = Rect::from_center_size(at(CHEVRON_X, pills_y + 15.5), Vec2::splat(28.0));
@@ -195,7 +195,7 @@ pub fn show_home(ui: &mut Ui, st: &mut AppState, out: &mut Vec<Action>) {
         }
         let mut x = TITLE_X - 1.0;
         for (p, glyph, label) in
-            [(Pill::Recent, g::CLOCK, "最近使用"), (Pill::Favorites, g::STAR, "我的最愛"), (Pill::Shared, g::PEOPLE, "分享")]
+            [(Pill::Recent, g::CLOCK, tr!("最近使用")), (Pill::Favorites, g::STAR, tr!("我的最愛")), (Pill::Shared, g::PEOPLE, tr!("分享"))]
         {
             let (w, clicked) = pill(ui, at(x, pills_y), glyph, label, state.pill == p);
             if clicked {
@@ -209,7 +209,7 @@ pub fn show_home(ui: &mut Ui, st: &mut AppState, out: &mut Vec<Action>) {
         let cols = Columns::new(width);
         if show_table {
             for (cx, w, label) in
-                [(cols.name, cols.name_w, "名稱"), (cols.date, cols.date_w, "存取日期"), (cols.activity, cols.activity_w, "活動")]
+                [(cols.name, cols.name_w, tr!("名稱")), (cols.date, cols.date_w, tr!("存取日期")), (cols.activity, cols.activity_w, tr!("活動"))]
             {
                 if w > 0.0 {
                     let r = Rect::from_center_size(at(cx + w / 2.0, header_y), vec2(w, 24.0));
@@ -259,13 +259,13 @@ pub fn show_this_pc(ui: &mut Ui, st: &mut AppState, out: &mut Vec<Action>) {
         y += 10.0;
         cells.iter_mut().for_each(|c| c.is_dir = true);
 
-        let page = Page { tab_id, origin, cells: &cells, sections: &sections, height: y, preview: settings.plugins.on(Plugin::QuickLook), previewing: preview.is_some() };
+        let page = Page { tab_id, origin, cells: &cells, sections: &sections, height: y, preview: settings.plugins.on(Plugin::QuickLook), previewing: preview.is_some(), single_click: settings.single_click };
         page.interact(ui, tab, context_menu.is_some() || tool.is_some(), out);
 
-        if has_folders && section_title(ui, origin, 0.0, "資料夾", state.folders_closed) {
+        if has_folders && section_title(ui, origin, 0.0, tr!("資料夾"), state.folders_closed) {
             state.folders_closed ^= true;
         }
-        if section_title(ui, origin, drives_y, "裝置和磁碟機", state.drives_closed) {
+        if section_title(ui, origin, drives_y, tr!("裝置和磁碟機"), state.drives_closed) {
             state.drives_closed ^= true;
         }
         page.paint(ui, tab, icons, cut, settings.show_extensions, &Columns::new(width));
@@ -425,6 +425,8 @@ struct Page<'a> {
     preview: bool,
     /// 預覽開著，不顯示提示
     previewing: bool,
+    /// 按一下就開啟
+    single_click: bool,
 }
 
 /// 拖曳是不是從這裡開始的（其他面板也可能放同型別的 payload）
@@ -525,12 +527,17 @@ impl Page<'_> {
         let single = || Action::Select(Selection::single(c.path.to_path_buf()));
         let selected = sel.contains(c.path);
 
+        let echo = self.single_click && super::echo_click(ctx);
         // 按下就選取，放開才處理複選，這樣拖曳多選項目時不會先被取消
-        if resp.is_pointer_button_down_on() && ctx.input(|i| i.pointer.primary_pressed()) && !selected && !m.command && !m.shift
+        if resp.is_pointer_button_down_on() && ctx.input(|i| i.pointer.primary_pressed()) && !selected && !m.command && !m.shift && !echo
         {
             out.push(single());
         }
-        if resp.clicked() && !m.command && !m.shift && is_double_click(ctx, resp.id) {
+        if echo {
+        } else if resp.clicked() && !m.command && !m.shift && (self.single_click || is_double_click(ctx, resp.id)) {
+            if self.single_click {
+                super::opened_by_click(ctx);
+            }
             out.push(single());
             out.push(match c.item {
                 Item::Row(_) if !c.is_dir => Action::Open(vec![c.path.to_path_buf()]),
@@ -603,21 +610,24 @@ impl Page<'_> {
             ctx.data_mut(|d| d.remove::<bool>(drag_flag()));
             return;
         };
-        let Some(pos) = ctx.pointer_latest_pos() else { return };
-        if !ctx.content_rect().contains(pos) {
+        if ctx.input(|i| i.pointer.any_released()) {
+            return;
+        }
+        let gone = crate::backend::drop::leaving(ctx);
+        let Some(pos) = ctx.pointer_latest_pos().filter(|p| !gone && ctx.content_rect().contains(*p)) else {
             DragAndDrop::clear_payload(ctx);
             ctx.stop_dragging();
             ctx.data_mut(|d| d.remove::<bool>(drag_flag()));
             out.push(Action::DragOut(paths.to_vec()));
             return;
-        }
+        };
         let what = match paths.as_slice() {
             [one] => one.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default(),
-            many => format!("{} 個項目", many.len()),
+            many => trf!("{} 個項目", many.len()),
         };
         let hint = self.drop_target(ctx).filter(|c| ui.clip_rect().contains(pos) && !paths.iter().any(|p| p == c.path)).map(|c| {
-            let verb = if drop_copies(&paths, c.path, ctx.input(|i| i.modifiers)) { "複製" } else { "移動" };
-            format!("{verb}到 {}", cell_name(c))
+            let copy = drop_copies(&paths, c.path, ctx.input(|i| i.modifiers));
+            if copy { trf!("複製到 {}", cell_name(c)) } else { trf!("移動到 {}", cell_name(c)) }
         });
         egui::Area::new(Id::unique("home_ghost")).order(Order::Tooltip).interactable(false).fixed_pos(pos + vec2(14.0, 14.0)).show(
             ctx,
@@ -795,7 +805,7 @@ fn paint_drive(ui: &Ui, rect: Rect, d: &Entry, icons: &mut IconCache, ppp: f32) 
 }
 
 pub(super) fn capacity_text(d: &DriveInfo) -> String {
-    format!("{} 可用，共 {}", format_size(d.free), format_size(d.total))
+    trf!("{} 可用，共 {}", format_size(d.free), format_size(d.total))
 }
 
 fn used_ratio(d: &DriveInfo) -> f32 {

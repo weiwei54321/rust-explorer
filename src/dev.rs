@@ -9,6 +9,7 @@
 //!   key [Ctrl+][Shift+][Alt+]<egui 鍵名>   text <字串>   shot <檔案.png>   print（印出分頁狀態）
 //!   idle <ms>（停止主動重繪，回報這段時間畫了幾個 frame；接近 0 才正常）
 //!   theme <light|dark>   extdrag x,y <檔案>（模擬從其他程式拖進來）   extdrop x,y <檔案>   extleave
+//!   pick <Background|Video|Font|Theme|SaveTheme|Plugin|StartFolder> <檔案>（當成使用者在對話框選了它）
 //!   hit x,y（印出系統認為那裡是視窗的哪個部位）   where（印出視窗位置）
 //! 跑完自動結束；總時間上限 60 秒。
 
@@ -159,6 +160,13 @@ impl DevScript {
                 out.push_back(Step::Ext(Some(d)));
                 out.push_back(Step::Sleep(150));
             }
+            // pick <哪一種> <檔案>：不開系統對話框，直接當成使用者選好了
+            "pick" => {
+                let (what, file) = arg.split_once(' ').expect("pick <哪一種> <檔案>");
+                use crate::backend::dialog::Pick::*;
+                let what = [Background, Video, Font, Theme, SaveTheme, Plugin, StartFolder, AddonFolder].into_iter().find(|p| format!("{p:?}") == what);
+                out.push_back(Step::Act(Action::Picked(what.expect("Pick"), file.into())));
+            }
             "print" => out.push_back(Step::Print),
             "nav" => out.push_back(Step::Act(Action::Navigate(match arg {
                 "home" => Location::Home,
@@ -237,10 +245,7 @@ impl DevScript {
                     })));
                     self.sleep_until = Some(Instant::now() + Duration::from_millis(60));
                 }
-                Step::Theme(light) => {
-                    crate::theme::apply(ctx, light);
-                    window::style(st.hwnd, light);
-                }
+                Step::Theme(light) => crate::app::restyle(ctx, st.hwnd, &st.settings.look, light),
                 Step::Ext(d) => drop::simulate(d),
                 Step::Hit(x, y) => println!("hit {x},{y} = {}", window::hit_test(st.hwnd, x, y)),
                 Step::Where => println!("where {:?}", window::placement(st.hwnd)),

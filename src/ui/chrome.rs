@@ -11,7 +11,9 @@ use eframe::egui::{
 
 use self::menu::{Item, Mark};
 use self::pic::Pic;
-use super::{paint_icon, sidebar, text_clipped};
+use super::{addons, paint_icon, sidebar, text_clipped};
+use crate::addons::{Spot, Status};
+use crate::backend::dialog::Pick;
 use crate::backend::listing::format_size;
 use crate::backend::window;
 use crate::model::*;
@@ -71,19 +73,22 @@ pub fn show_top(ui: &mut Ui, st: &mut AppState, out: &mut Vec<Action>) {
     // 原版在一般視窗的分頁上方留白，最大化時才貼齊頂端
     let gap = if is_flush(&ctx) { 0.0 } else { theme::TAB_GAP };
     let tabs_h = theme::TABBAR_H + gap;
-    let h = tabs_h + theme::NAVBAR_H + theme::CMDBAR_H;
+    let toolbar = st.settings.toolbar;
+    let h = tabs_h + theme::NAVBAR_H + if toolbar { theme::CMDBAR_H } else { 0.0 };
     egui::Panel::top("chrome")
         .exact_size(h)
         .resizable(false)
         .show_separator_line(false)
-        .frame(Frame::NONE.fill(theme::c().bg))
+        .frame(Frame::NONE)
         .show(ui, |ui| {
             let full = ui.max_rect();
             let row = |y: f32, h: f32| Rect::from_min_size(pos2(full.left(), full.top() + y), vec2(full.width(), h));
             // 導覽列先畫，作用中分頁的底部才能蓋住交界線
             navbar(ui, row(tabs_h, theme::NAVBAR_H), st, &mut s, out);
             tabbar(ui, row(0.0, tabs_h), gap, st, &mut s, out);
-            cmdbar(ui, row(tabs_h + theme::NAVBAR_H, theme::CMDBAR_H), st, out);
+            if toolbar {
+                cmdbar(ui, row(tabs_h + theme::NAVBAR_H, theme::CMDBAR_H), st, out);
+            }
         });
     ctx.data_mut(|d| d.insert_temp(state_id(), s));
 }
@@ -344,7 +349,7 @@ fn tabbar(ui: &mut Ui, rect: Rect, gap: f32, st: &mut AppState, s: &mut State, o
     }
 
     let plus = Rect::from_center_size(pos2(strip.right() + 22.5, rect.top() + 16.0), vec2(32.0, 24.0));
-    if tip(hot(ui, plus, base.with("plus"), true, false), "新增分頁 (Ctrl+T)").clicked() {
+    if tip(hot(ui, plus, base.with("plus"), true, false), tr!("新增分頁 (Ctrl+T)")).clicked() {
         out.push(Action::NewTab(None));
     }
     glyph_at(ui, plus.center() + vec2(0.0, 1.0), g::ADD, 12.0, theme::c().text);
@@ -362,7 +367,9 @@ fn tab_tooltip(t: &Tab) -> String {
 fn tab_shape(p: &egui::Painter, r: Rect) {
     const F: f32 = 4.0;
     let top = CornerRadius { nw: 8, ne: 8, sw: 0, se: 0 };
-    for (x, edge) in [(r.left() - F, r.left()), (r.right(), r.right() + F)] {
+    // 底色半透明時蓋不出弧線
+    let feet = [(r.left() - F, r.left()), (r.right(), r.right() + F)];
+    for (x, edge) in feet.into_iter().filter(|_| theme::c().titlebar.is_opaque()) {
         let foot = Rect::from_min_max(pos2(x, r.bottom() - F), pos2(edge, r.bottom()));
         p.rect_filled(foot, 0.0, theme::c().navbar);
         let center = if edge == r.left() { foot.left_top() } else { foot.right_top() };
@@ -375,20 +382,20 @@ fn tab_shape(p: &egui::Painter, r: Rect) {
 fn tab_menu(resp: &Response, i: usize, st: &AppState, out: &mut Vec<Action>) {
     let n = st.tabs.len();
     menu::context(resp, 200.0, |ui| {
-        if menu::item(ui, Item::new(Pic::Glyph(g::CLOSE), "關閉分頁").keys("Ctrl+W")).clicked() {
+        if menu::item(ui, Item::new(Pic::Glyph(g::CLOSE), tr!("關閉分頁")).keys("Ctrl+W")).clicked() {
             out.push(Action::CloseTab(i));
             ui.close();
         }
-        if menu::item(ui, Item::new(Pic::None, "關閉其他分頁").enabled(n > 1)).clicked() {
+        if menu::item(ui, Item::new(Pic::None, tr!("關閉其他分頁")).enabled(n > 1)).clicked() {
             out.extend((0..n).rev().filter(|&k| k != i).map(Action::CloseTab));
             ui.close();
         }
-        if menu::item(ui, Item::new(Pic::None, "關閉右側分頁").enabled(i + 1 < n)).clicked() {
+        if menu::item(ui, Item::new(Pic::None, tr!("關閉右側分頁")).enabled(i + 1 < n)).clicked() {
             out.extend((i + 1..n).rev().map(Action::CloseTab));
             ui.close();
         }
         menu::separator(ui);
-        if menu::item(ui, Item::new(Pic::None, "複製分頁")).clicked() {
+        if menu::item(ui, Item::new(Pic::None, tr!("複製分頁"))).clicked() {
             out.push(Action::NewTab(Some(st.tabs[i].location.clone())));
             ui.close();
         }
@@ -399,14 +406,14 @@ fn tab_menu(resp: &Response, i: usize, st: &AppState, out: &mut Vec<Action>) {
 fn caption_buttons(ui: &Ui, rect: Rect, base: Id, maximized: bool) -> f32 {
     let ctx = ui.ctx();
     let buttons = [
-        ("close", g::CLOSE, "關閉", ViewportCommand::Close),
+        ("close", g::CLOSE, tr!("關閉"), ViewportCommand::Close),
         (
             "max",
             if maximized { g::RESTORE } else { g::MAXIMIZE },
-            if maximized { "還原" } else { "最大化" },
+            if maximized { tr!("還原##視窗") } else { tr!("最大化") },
             ViewportCommand::Maximized(!maximized),
         ),
-        ("min", g::MINIMIZE, "最小化", ViewportCommand::Minimized(true)),
+        ("min", g::MINIMIZE, tr!("最小化"), ViewportCommand::Minimized(true)),
     ];
     let mut right = rect.right();
     for (name, glyph, text, cmd) in buttons {
@@ -476,7 +483,7 @@ fn navbar(ui: &mut Ui, rect: Rect, st: &mut AppState, s: &mut State, out: &mut V
         out.push(Action::Back);
     }
     // 搜尋中的第一次「上一頁」只會離開搜尋，所以要多退一次
-    history_menu(&tip(resp, "上一頁 (Alt+向左鍵)"), &t.back, usize::from(searching), Action::Back, st, out);
+    history_menu(&tip(resp, tr!("上一頁 (Alt+向左鍵)")), &t.back, usize::from(searching), Action::Back, st, out);
 
     let t = st.tab();
     let can_fwd = !t.forward.is_empty();
@@ -485,13 +492,13 @@ fn navbar(ui: &mut Ui, rect: Rect, st: &mut AppState, s: &mut State, out: &mut V
     if resp.clicked() {
         out.push(Action::Forward);
     }
-    history_menu(&tip(resp, "下一頁 (Alt+向右鍵)"), &t.forward, 0, Action::Forward, st, out);
+    history_menu(&tip(resp, tr!("下一頁 (Alt+向右鍵)")), &t.forward, 0, Action::Forward, st, out);
 
     // 常用頁在截圖中「往上」仍是亮的，但沒有上一層可去
     let has_parent = t.location.parent().is_some();
     let (c, resp) = button(ui, 2, "up", has_parent);
     glyph_at(ui, c, g::UP, 12.0, color(has_parent || t.location == Location::Home));
-    if tip(resp, "往上 (Alt+向上鍵)").clicked() {
+    if tip(resp, tr!("往上 (Alt+向上鍵)")).clicked() {
         out.push(Action::Up);
     }
 
@@ -502,7 +509,7 @@ fn navbar(ui: &mut Ui, rect: Rect, st: &mut AppState, s: &mut State, out: &mut V
     } else {
         glyph_at(ui, c, g::REFRESH, 12.0, theme::c().text);
     }
-    if tip(resp, if loading { "載入中…" } else { "重新整理 (F5)" }).clicked() {
+    if tip(resp, if loading { tr!("載入中…") } else { tr!("重新整理 (F5)") }).clicked() {
         out.push(Action::Refresh);
     }
 
@@ -695,11 +702,11 @@ fn crumb_chevron(
             Some(p) => st.places.children(p).map(|v| v.into_iter().map(|n| (n.name, n.location)).collect()),
         };
         let Some(nodes): Option<Vec<(String, Location)>> = nodes else {
-            menu::note(ui, "載入中…");
+            menu::note(ui, tr!("載入中…"));
             return;
         };
         if nodes.is_empty() {
-            menu::note(ui, "沒有子資料夾");
+            menu::note(ui, tr!("沒有子資料夾"));
             return;
         }
         let px = (16.0 * ui.pixels_per_point()).round() as u32;
@@ -767,7 +774,7 @@ fn search(ui: &mut Ui, rect: Rect, base: Id, st: &mut AppState, s: &mut State, o
     let text_right = if has_text { clear_rect.left() - 2.0 } else { rect.right() - 34.0 };
     let inner = Rect::from_min_max(pos2(rect.left() + 15.0, rect.top()), pos2(text_right, rect.bottom() - 4.0));
     if !has_text {
-        let hint = format!("搜尋 {title}");
+        let hint = trf!("搜尋 {}", title);
         text_clipped(ui, inner, Align2::LEFT_CENTER, &hint, FontId::proportional(14.0), theme::gray(0xcf));
     }
     let resp = line_edit(ui, inner, edit_id, &mut t.search_text, grab);
@@ -784,7 +791,7 @@ fn search(ui: &mut Ui, rect: Rect, base: Id, st: &mut AppState, s: &mut State, o
         resp.surrender_focus();
     }
     if has_text {
-        let r = tip(hot(ui, clear_rect, base.with("clear"), true, false), "清除");
+        let r = tip(hot(ui, clear_rect, base.with("clear"), true, false), tr!("清除"));
         glyph_at(ui, clear_rect.center(), g::CLOSE, 10.0, theme::c().text);
         clear |= r.clicked();
     }
@@ -890,20 +897,20 @@ fn is_zip(p: &Path) -> bool {
 
 const DROP_PAD: f32 = 56.0;
 const DROP_ICON_W: f32 = 48.0;
-const EXTRACT: &str = "全部解壓縮";
 
 fn cmdbar(ui: &mut Ui, rect: Rect, st: &mut AppState, out: &mut Vec<Action>) {
     let base = ui.scope_id().with("cmdbar");
     let line = Stroke::new(1.0, theme::c().line);
+    ui.painter().rect_filled(rect, 0.0, theme::c().bg);
     ui.painter().hline(rect.x_range(), rect.top() + 0.5, line);
     ui.painter().hline(rect.x_range(), rect.bottom() - 0.5, line);
 
     let can = capabilities(st);
     let label = |t: &str| text_width(ui, t, theme::body()).round();
     let drop_w = |t: &str| label(t) + DROP_PAD;
-    let extract_w = if can.archive.is_some() { label(EXTRACT) + 44.0 + 14.0 } else { 0.0 };
-    let details_w = label("詳細資料") + 44.0;
-    let four: f32 = ["新增", "排序", "檢視", "篩選"].iter().map(|t| drop_w(t)).sum();
+    let extract_w = if can.archive.is_some() { label(tr!("全部解壓縮")) + 44.0 + 14.0 } else { 0.0 };
+    let details_w = label(tr!("詳細資料")) + 44.0;
+    let four: f32 = [tr!("新增"), tr!("排序"), tr!("檢視"), tr!("篩選")].iter().map(|t| drop_w(t)).sum();
     let full = 8.0 + four + 14.0 + 6.0 * 48.0 + 14.0 + 18.0 + 14.0 + 36.0 + extract_w + 16.0 + details_w + 10.0;
     let icons = full - four + 4.0 * DROP_ICON_W - details_w + 40.0;
     let d = density(rect.width(), full, icons);
@@ -931,7 +938,7 @@ fn cmdbar(ui: &mut Ui, rect: Rect, st: &mut AppState, out: &mut Vec<Action>) {
         if d == Density::Full { resp } else { tip(resp, name) }
     };
 
-    let resp = drop(ui, &mut x, "新增", pic::Vec16::New, can.write);
+    let resp = drop(ui, &mut x, tr!("新增"), pic::Vec16::New, can.write);
     menu::dropdown(&resp, 240.0, |ui| new_menu(ui, out));
     x += 6.0;
     sep(ui, x);
@@ -952,13 +959,13 @@ fn cmdbar(ui: &mut Ui, rect: Rect, st: &mut AppState, out: &mut Vec<Action>) {
     }
     x += 8.0;
 
-    let resp = drop(ui, &mut x, "排序", pic::Vec16::Sort, can.arrange);
+    let resp = drop(ui, &mut x, tr!("排序"), pic::Vec16::Sort, can.arrange);
     menu::dropdown(&resp, 220.0, |ui| sort_menu(ui, st.tab(), out));
     x += 9.0;
-    let resp = drop(ui, &mut x, "檢視", pic::Vec16::View, true);
+    let resp = drop(ui, &mut x, tr!("檢視"), pic::Vec16::View, true);
     menu::dropdown(&resp, 260.0, |ui| view_menu(ui, st, out));
     x += 9.0;
-    let resp = drop(ui, &mut x, "篩選", pic::Vec16::Filter, true);
+    let resp = drop(ui, &mut x, tr!("篩選"), pic::Vec16::Filter, true);
     if !st.tab().filter.is_empty() {
         ui.painter().circle_filled(pos2(resp.rect.left() + 25.0, cy - 7.0), 3.0, theme::c().accent);
     }
@@ -976,9 +983,9 @@ fn cmdbar(ui: &mut Ui, rect: Rect, st: &mut AppState, out: &mut Vec<Action>) {
         let resp = hot(ui, r, base.with("extract"), true, false);
         glyph_at(ui, pos2(r.left() + 18.0, cy), g::ZIP, 16.0, theme::gray(0xe0));
         if with_text {
-            ui.painter().text(pos2(r.left() + 33.0, cy), Align2::LEFT_CENTER, EXTRACT, theme::body(), theme::c().text);
+            ui.painter().text(pos2(r.left() + 33.0, cy), Align2::LEFT_CENTER, tr!("全部解壓縮"), theme::body(), theme::c().text);
         }
-        if tip(resp, if with_text { "" } else { EXTRACT }).clicked() {
+        if tip(resp, if with_text { "" } else { tr!("全部解壓縮") }).clicked() {
             out.push(Action::Extract(zip.clone()));
         }
         x += w + 6.0;
@@ -993,17 +1000,21 @@ fn cmdbar(ui: &mut Ui, rect: Rect, st: &mut AppState, out: &mut Vec<Action>) {
     for dx in [-6.5, 0.0, 6.5] {
         ui.painter().rect_filled(Rect::from_center_size(pos2(r.center().x - 0.5 + dx, cy + 0.5), vec2(3.0, 3.0)), 1.0, theme::c().text);
     }
-    menu::dropdown(&tip(resp, "查看更多"), 260.0, |ui| more_menu(ui, st, &can, d == Density::Compact, out));
+    menu::dropdown(&tip(resp, tr!("查看更多")), 260.0, |ui| more_menu(ui, st, &can, d == Density::Compact, out));
+
+    x += 36.0 + 8.0;
 
     let w = if d == Density::Full { details_w } else { 40.0 };
     let r = Rect::from_min_size(pos2(rect.right() - 10.0 - w, cy - 16.0), vec2(w, 32.0));
+    // 內建按鈕先排好，插件的按鈕只用剩下的空間
+    addon_buttons(ui, x, r.left() - 8.0, cy, 32.0, base.with("addons"), Spot::Toolbar, st, out);
     let resp = hot(ui, r, base.with("details"), true, st.settings.details_pane);
     let icon_x = if d == Density::Full { r.left() + 7.0 } else { r.left() + 10.0 };
     pic::draw(ui.painter(), pos2(icon_x, cy - 10.0), pic::Vec16::Details, true);
     if d == Density::Full {
-        ui.painter().text(pos2(r.left() + 33.0, cy), Align2::LEFT_CENTER, "詳細資料", theme::body(), theme::c().text);
+        ui.painter().text(pos2(r.left() + 33.0, cy), Align2::LEFT_CENTER, tr!("詳細資料"), theme::body(), theme::c().text);
     }
-    if tip(resp, "顯示或隱藏詳細資料窗格 (Alt+P)").clicked() {
+    if tip(resp, tr!("顯示或隱藏詳細資料窗格 (Alt+P)")).clicked() {
         out.push(Action::ToggleDetailsPane);
     }
 }
@@ -1012,12 +1023,12 @@ type EditCommand = ((&'static str, &'static str), pic::Vec16, bool, Action);
 
 fn edit_commands(can: &Can) -> [EditCommand; 6] {
     [
-        (("剪下", "(Ctrl+X)"), pic::Vec16::Cut, can.cut, Action::Cut),
-        (("複製", "(Ctrl+C)"), pic::Vec16::Copy, can.copy, Action::Copy),
-        (("貼上", "(Ctrl+V)"), pic::Vec16::Paste, can.paste, Action::Paste),
-        (("重新命名", "(F2)"), pic::Vec16::Rename, can.rename, Action::StartRename),
-        (("分享", ""), pic::Vec16::Share, can.share, Action::Share),
-        (("刪除", "(Delete)"), pic::Vec16::Delete, can.delete, Action::Delete { permanent: false }),
+        ((tr!("剪下"), "(Ctrl+X)"), pic::Vec16::Cut, can.cut, Action::Cut),
+        ((tr!("複製"), "(Ctrl+C)"), pic::Vec16::Copy, can.copy, Action::Copy),
+        ((tr!("貼上"), "(Ctrl+V)"), pic::Vec16::Paste, can.paste, Action::Paste),
+        ((tr!("重新命名"), "(F2)"), pic::Vec16::Rename, can.rename, Action::StartRename),
+        ((tr!("分享"), ""), pic::Vec16::Share, can.share, Action::Share),
+        ((tr!("刪除"), "(Delete)"), pic::Vec16::Delete, can.delete, Action::Delete { permanent: false }),
     ]
 }
 
@@ -1031,8 +1042,8 @@ fn with_shift(ui: &Ui, a: Action) -> Action {
 
 fn new_menu(ui: &mut Ui, out: &mut Vec<Action>) {
     for (pic, name, keys, action) in [
-        (g::NEW_FOLDER, "資料夾", "Ctrl+Shift+N", Action::NewFolder),
-        (g::FILE, "文字文件", "", Action::NewTextFile),
+        (g::NEW_FOLDER, tr!("資料夾"), "Ctrl+Shift+N", Action::NewFolder),
+        (g::FILE, tr!("文字文件"), "", Action::NewTextFile),
     ] {
         if menu::item(ui, Item::new(Pic::Glyph(pic), name).keys(keys)).clicked() {
             out.push(action);
@@ -1059,11 +1070,11 @@ fn sort_menu(ui: &mut Ui, t: &Tab, out: &mut Vec<Action>) {
         pick(ui, t.sort == k, k.label(), Action::SetSort(k));
     }
     menu::separator(ui);
-    pick(ui, t.ascending, "遞增", Action::SetAscending(true));
-    pick(ui, !t.ascending, "遞減", Action::SetAscending(false));
+    pick(ui, t.ascending, tr!("遞增"), Action::SetAscending(true));
+    pick(ui, !t.ascending, tr!("遞減"), Action::SetAscending(false));
     menu::separator(ui);
-    menu::submenu(ui, Item::new(Pic::None, "分組依據").mark(Mark::Off), 180.0, |ui| {
-        pick(ui, t.group_by.is_none(), "(無)", Action::SetGroup(None));
+    menu::submenu(ui, Item::new(Pic::None, tr!("分組依據")).mark(Mark::Off), 180.0, |ui| {
+        pick(ui, t.group_by.is_none(), tr!("(無)"), Action::SetGroup(None));
         for k in SortKey::ALL {
             pick(ui, t.group_by == Some(k), k.label(), Action::SetGroup(Some(k)));
         }
@@ -1081,17 +1092,17 @@ fn view_menu(ui: &mut Ui, st: &AppState, out: &mut Vec<Action>) {
     }
     menu::separator(ui);
     let s = &st.settings;
-    let pane = Item::new(Pic::Vec(pic::Vec16::Details), "詳細資料窗格").keys("Alt+P").mark(check(s.details_pane));
+    let pane = Item::new(Pic::Vec(pic::Vec16::Details), tr!("詳細資料窗格")).keys("Alt+P").mark(check(s.details_pane));
     if menu::item(ui, pane).clicked() {
         out.push(Action::ToggleDetailsPane);
         ui.close();
     }
     menu::separator(ui);
-    menu::submenu(ui, Item::new(Pic::None, "顯示").mark(Mark::Off), 200.0, |ui| {
+    menu::submenu(ui, Item::new(Pic::None, tr!("顯示")).mark(Mark::Off), 200.0, |ui| {
         for (on, name, action) in [
-            (s.show_hidden, "隱藏的項目", Action::ToggleHidden),
-            (s.show_extensions, "副檔名", Action::ToggleExtensions),
-            (s.checkboxes, "項目核取方塊", Action::ToggleCheckboxes),
+            (s.show_hidden, tr!("隱藏的項目"), Action::ToggleHidden),
+            (s.show_extensions, tr!("副檔名"), Action::ToggleExtensions),
+            (s.checkboxes, tr!("項目核取方塊"), Action::ToggleCheckboxes),
         ] {
             if menu::item(ui, Item::new(Pic::None, name).mark(check(on))).clicked() {
                 out.push(action);
@@ -1109,7 +1120,7 @@ fn filter_menu(ui: &mut Ui, t: &Tab, out: &mut Vec<Action>) {
         }
     }
     menu::separator(ui);
-    let clear = Item::new(Pic::None, "清除篩選").mark(Mark::Off).enabled(!t.filter.is_empty());
+    let clear = Item::new(Pic::None, tr!("清除篩選")).mark(Mark::Off).enabled(!t.filter.is_empty());
     if menu::item(ui, clear).clicked() {
         out.push(Action::ClearFilter);
         ui.close();
@@ -1130,29 +1141,29 @@ fn more_menu(ui: &mut Ui, st: &AppState, can: &Can, compact: bool, out: &mut Vec
         menu::separator(ui);
     }
     if matches!(st.tab().location, Location::ThisPc | Location::Network) {
-        row(ui, Pic::Glyph(g::MAP_DRIVE), "連線網路磁碟機…", "", true, Action::ConnectDrive(None));
-        row(ui, Pic::Glyph(g::UNMAP_DRIVE), "中斷網路磁碟機連線…", "", true, Action::DisconnectDrive(None));
+        row(ui, Pic::Glyph(g::MAP_DRIVE), tr!("連線網路磁碟機…"), "", true, Action::ConnectDrive(None));
+        row(ui, Pic::Glyph(g::UNMAP_DRIVE), tr!("中斷網路磁碟機連線…"), "", true, Action::DisconnectDrive(None));
         menu::separator(ui);
     }
-    row(ui, Pic::Glyph(g::UNDO), "復原", "Ctrl+Z", st.ops.can_undo(), Action::Undo);
-    row(ui, Pic::Glyph(g::REDO), "重做", "Ctrl+Y", st.ops.can_redo(), Action::Redo);
+    row(ui, Pic::Glyph(g::UNDO), tr!("復原"), "Ctrl+Z", st.ops.can_undo(), Action::Undo);
+    row(ui, Pic::Glyph(g::REDO), tr!("重做"), "Ctrl+Y", st.ops.can_redo(), Action::Redo);
     menu::separator(ui);
     let t = st.tab();
     let some = !t.selection.set.is_empty();
-    row(ui, Pic::Glyph(g::ZIP), "壓縮成 ZIP 檔案", "", some && can.write, Action::Compress);
+    row(ui, Pic::Glyph(g::ZIP), tr!("壓縮成 ZIP 檔案"), "", some && can.write, Action::Compress);
     if let Some(zip) = &can.archive {
-        row(ui, Pic::Glyph(g::FOLDER_OPEN), "解壓縮", "", true, Action::Extract(zip.clone()));
+        row(ui, Pic::Glyph(g::FOLDER_OPEN), tr!("解壓縮"), "", true, Action::Extract(zip.clone()));
     }
-    row(ui, Pic::Glyph(g::LINK), "複製路徑", "Ctrl+Shift+C", some, Action::CopyPathText);
+    row(ui, Pic::Glyph(g::LINK), tr!("複製路徑"), "Ctrl+Shift+C", some, Action::CopyPathText);
     menu::separator(ui);
-    row(ui, Pic::Glyph(g::SELECT_ALL), "全選", "Ctrl+A", can.select, Action::SelectAll);
-    row(ui, Pic::None, "全部不選", "", some, Action::SelectNone);
-    row(ui, Pic::None, "反向選擇", "", can.select, Action::InvertSelection);
+    row(ui, Pic::Glyph(g::SELECT_ALL), tr!("全選"), "Ctrl+A", can.select, Action::SelectAll);
+    row(ui, Pic::None, tr!("全部不選"), "", some, Action::SelectNone);
+    row(ui, Pic::None, tr!("反向選擇"), "", can.select, Action::InvertSelection);
     menu::separator(ui);
     // 沒有選取時顯示目前資料夾的內容
     let here = t.location.path().map(Path::to_path_buf);
     let enabled = can.real && (some || here.is_some());
-    let item = Item::new(Pic::Glyph(g::PROPERTIES), "內容").keys("Alt+Enter").enabled(enabled);
+    let item = Item::new(Pic::Glyph(g::PROPERTIES), tr!("內容")).keys("Alt+Enter").enabled(enabled);
     if menu::item(ui, item).clicked() {
         out.push(Action::Properties(if some { t.selected_paths() } else { here.into_iter().collect() }));
         ui.close();
@@ -1184,9 +1195,9 @@ fn status(ui: &mut Ui, st: &mut AppState, out: &mut Vec<Action>) {
         _ => t.visible.len(),
     };
 
-    let mut parts = vec![format!("{} 個項目", thousands(count))];
+    let mut parts = vec![trf!("{} 個項目", thousands(count))];
     if !t.selection.set.is_empty() {
-        let mut p = format!("已選取 {} 個項目", thousands(t.selection.set.len()));
+        let mut p = trf!("已選取 {} 個項目", thousands(t.selection.set.len()));
         if let Some(size) = selected_size(ui.ctx(), t) {
             p.push_str("  ");
             p.push_str(&size);
@@ -1194,7 +1205,7 @@ fn status(ui: &mut Ui, st: &mut AppState, out: &mut Vec<Action>) {
         parts.push(p);
     }
     if t.loading {
-        parts.push(if searching { "正在搜尋…".into() } else { "載入中…".into() });
+        parts.push(if searching { tr!("正在搜尋…").into() } else { tr!("載入中…").into() });
     }
 
     let view = t.view;
@@ -1211,17 +1222,37 @@ fn status(ui: &mut Ui, st: &mut AppState, out: &mut Vec<Action>) {
         }
     }
 
-    // 插件：齒輪在檢視鈕左邊，再過去是暫存籃
+    // 檢視鈕左邊依序是設定、插件、暫存籃
+    let r = status_button(rect, right);
+    right -= 26.0;
+    let resp = hot(ui, r, base.with("settings"), true, false);
+    glyph_at(ui, r.center(), g::GEAR, 14.0, theme::gray(0xe0));
+    if tip(resp, tr!("設定 (Ctrl+,)")).clicked() {
+        out.push(Action::OpenSettings);
+    }
     let r = status_button(rect, right);
     right -= 26.0;
     let id = base.with("plugins");
     let resp = hot(ui, r, id, true, popup_open(ui, id));
-    glyph_at(ui, r.center(), g::GEAR, 14.0, theme::gray(0xe0));
+    glyph_at(ui, r.center(), g::PUZZLE, 14.0, theme::gray(0xe0));
+    let waiting = st.host.pending.len();
+    if waiting > 0 {
+        let at = pos2(r.right() - 5.0, r.top() + 6.0);
+        ui.painter().circle_filled(at, 6.0, theme::c().accent);
+        let n = if waiting > 9 { "9+".into() } else { waiting.to_string() };
+        ui.painter().text(at, Align2::CENTER_CENTER, n, FontId::proportional(8.5), theme::c().on_accent);
+    }
     menu::dropdown(&resp, 372.0, |ui| plugin_menu(ui, st, out));
-    tip(resp, "插件");
+    let text = if waiting > 0 { trf!("插件（有 {} 件事等你確認）", waiting) } else { tr!("插件").into() };
+    tip(resp, &text);
     if st.settings.plugins.on(Plugin::Shelf) {
         right = shelf_button(ui, rect, right, base.with("shelf"), st, out);
     }
+    right = super::update::badge(ui, rect, right, &st.update, out);
+
+    // 最多佔一半，項目數量才看得到
+    let left = right - (rect.width() * 0.4).min(right - rect.left() - 180.0);
+    right = addon_buttons(ui, left, right, rect.top() + 12.0, 22.0, base.with("addons"), Spot::Status, st, out);
 
     let mut x = rect.left() + 14.0;
     for p in parts {
@@ -1236,15 +1267,83 @@ fn status(ui: &mut Ui, st: &mut AppState, out: &mut Vec<Action>) {
     }
 }
 
+/// 放得下幾個；放不下時要留 `more` 給「其他」按鈕。
+fn fit_buttons(widths: &[f32], avail: f32, more: f32) -> usize {
+    if widths.iter().sum::<f32>() <= avail {
+        return widths.len();
+    }
+    let mut used = more;
+    widths.iter().take_while(|w| { used += **w; used <= avail }).count()
+}
+
+/// 插件加的按鈕，靠右排在 `left`–`right` 之間；工具列則靠左。放不下的收進選單。回傳左緣。
+#[allow(clippy::too_many_arguments)]
+fn addon_buttons(ui: &Ui, left: f32, right: f32, cy: f32, h: f32, base: Id, spot: Spot, st: &AppState, out: &mut Vec<Action>) -> f32 {
+    const MORE: f32 = 30.0;
+    let all: Vec<(&str, &str, &str, &str)> = st
+        .addons
+        .list
+        .iter()
+        .filter(|a| a.on)
+        .flat_map(|a| a.manifest.buttons.iter().map(move |b| (a, b)))
+        .filter(|(_, b)| b.place == spot)
+        .map(|(a, b)| (a.id.as_str(), a.manifest.name.as_str(), b.function.as_str(), b.label.as_str()))
+        .collect();
+    if all.is_empty() || right - left < MORE {
+        return right;
+    }
+    let widths: Vec<f32> = all.iter().map(|b| (text_width(ui, b.3, theme::body()).ceil() + 38.0).min(180.0)).collect();
+    let n = fit_buttons(&widths, right - left, MORE);
+    let used = widths[..n].iter().sum::<f32>() + if n < all.len() { MORE } else { 0.0 };
+    let start = if spot == Spot::Toolbar { left } else { right - used };
+    let mut x = start;
+    let c = theme::c();
+    for (i, (id, name, function, label)) in all[..n].iter().enumerate() {
+        let r = Rect::from_min_size(pos2(x, cy - h / 2.0), vec2(widths[i] - 4.0, h));
+        x += widths[i];
+        let resp = hot(ui, r, base.with((id, i)), true, st.host.busy(id));
+        glyph_at(ui, pos2(r.left() + 13.0, cy), g::PUZZLE, 12.0, c.text_dim);
+        text_clipped(ui, r.with_min_x(r.left() + 25.0).with_max_x(r.right() - 6.0), Align2::LEFT_CENTER, label, theme::body(), c.text);
+        // 一律說明是哪個插件加的
+        if tip(resp, &trf!("{}（插件「{}」）", label, name)).clicked() {
+            out.push(Action::AddonButton((*id).into(), (*function).into()));
+        }
+    }
+    if n < all.len() {
+        let r = Rect::from_min_size(pos2(x, cy - h / 2.0), vec2(MORE - 4.0, h));
+        let id = base.with("more");
+        let resp = hot(ui, r, id, true, popup_open(ui, id));
+        glyph_at(ui, r.center(), g::MORE, 12.0, c.text);
+        menu::dropdown(&tip(resp, tr!("其他插件按鈕")), 260.0, |ui| {
+            for (id, name, function, label) in &all[n..] {
+                if menu::item(ui, Item::new(Pic::Glyph(g::PUZZLE), label).keys(name)).clicked() {
+                    out.push(Action::AddonButton((*id).into(), (*function).into()));
+                    ui.close();
+                }
+            }
+        });
+    }
+    start
+}
+
 /// 狀態列上右緣在 `right` 的 24x22 按鈕
 fn status_button(bar: Rect, right: f32) -> Rect {
     Rect::from_min_size(pos2(right - 24.0, bar.top() + 1.0), vec2(24.0, 22.0))
 }
 
-/// 齒輪選單：每個插件一列，按一下切換，有視窗的可以直接打開。
+/// 拼圖選單：每個插件一列，按一下切換，有視窗的可以直接打開。
 fn plugin_menu(ui: &mut Ui, st: &AppState, out: &mut Vec<Action>) {
+    if addons::pending(ui, st, out) {
+        ui.close();
+    }
+    if let Some(id) = st.host.look_by() {
+        let item = Item::new(Pic::Glyph(g::PALETTE), tr!("還原插件改過的外觀"));
+        if menu::item(ui, item).clicked() {
+            out.push(Action::AddonResetLook(id.to_owned()));
+        }
+    }
     let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), 38.0), Sense::hover());
-    ui.painter().text(pos2(r.left() + 10.0, r.center().y), Align2::LEFT_CENTER, "插件", theme::bold(14.0), theme::c().text);
+    ui.painter().text(pos2(r.left() + 10.0, r.center().y), Align2::LEFT_CENTER, tr!("插件"), theme::bold(14.0), theme::c().text);
     for p in Plugin::ALL {
         let on = st.settings.plugins.on(p);
         let (r, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 50.0), Sense::click());
@@ -1265,7 +1364,7 @@ fn plugin_menu(ui: &mut Ui, st: &AppState, out: &mut Vec<Action>) {
             let fill = if resp.hovered() { theme::c().pill_hover } else { theme::c().pill };
             ui.painter().rect_filled(b, 4.0, fill);
             ui.painter().rect_stroke(b, 4.0, Stroke::new(1.0, theme::c().menu_line), egui::StrokeKind::Inside);
-            ui.painter().text(b.center(), Align2::CENTER_CENTER, "開啟", theme::body(), theme::c().text);
+            ui.painter().text(b.center(), Align2::CENTER_CENTER, tr!("開啟"), theme::body(), theme::c().text);
             if resp.clicked() {
                 out.push(Action::OpenTool(t));
                 ui.close();
@@ -1280,7 +1379,83 @@ fn plugin_menu(ui: &mut Ui, st: &AppState, out: &mut Vec<Action>) {
             out.push(Action::TogglePlugin(p));
         }
     }
+    menu::separator(ui);
+    addon_list(ui, st, out);
     ui.add_space(6.0);
+}
+
+/// 使用者自己加的插件：點一列看詳細，開關從關到開會先跳出警告。
+fn addon_list(ui: &mut Ui, st: &AppState, out: &mut Vec<Action>) {
+    let c = theme::c();
+    let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), 34.0), Sense::hover());
+    ui.painter().text(pos2(r.left() + 10.0, r.center().y), Align2::LEFT_CENTER, tr!("自訂插件"), theme::bold(14.0), c.text);
+    if st.addons.list.is_empty() {
+        let text = tr!("可以加入自己寫的或別人分享的插件。加入前會先檢查它會做什麼。");
+        egui::Frame::NONE.inner_margin(Margin { left: 10, right: 10, top: 0, bottom: 8 }).show(ui, |ui| {
+            ui.add(egui::Label::new(egui::RichText::new(text).color(c.text_dim)).wrap());
+        });
+    }
+    let mut act = None;
+    for a in &st.addons.list {
+        let (r, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 50.0), Sense::click());
+        if !ui.is_rect_visible(r) {
+            continue;
+        }
+        if resp.hovered() || resp.has_focus() {
+            ui.painter().rect_filled(r.shrink2(vec2(0.0, 1.0)), 4.0, theme::overlay(12));
+        }
+        let color = if a.on { c.text } else { c.text_dim };
+        let cy = r.center().y;
+        glyph_at(ui, pos2(r.left() + 22.0, cy), g::PUZZLE, 16.0, color);
+        let mut right = r.right() - 64.0;
+        if a.status != Status::Broken {
+            let s = pos2(r.right() - 32.0, cy);
+            switch(ui, s, a.on);
+            if ui.interact(Rect::from_center_size(s, vec2(52.0, 32.0)), resp.id.with("switch"), Sense::click()).clicked() {
+                act = Some((Action::AddonToggle(a.id.clone()), !a.on));
+            }
+        }
+        if a.on {
+            let w = text_width(ui, tr!("執行"), theme::body()) + 22.0;
+            let b = Rect::from_min_max(pos2(right - w, cy - 13.0), pos2(right, cy + 13.0));
+            right = b.left() - 8.0;
+            let resp = ui.interact(b, resp.id.with("run"), Sense::click());
+            ui.painter().rect_filled(b, 4.0, if resp.hovered() { c.pill_hover } else { c.pill });
+            ui.painter().rect_stroke(b, 4.0, Stroke::new(1.0, c.menu_line), egui::StrokeKind::Inside);
+            ui.painter().text(b.center(), Align2::CENTER_CENTER, tr!("執行"), theme::body(), c.text);
+            if resp.clicked() {
+                act = Some((Action::AddonRun(a.id.clone()), true));
+            }
+        }
+        let state = match a.status {
+            Status::Ready => None,
+            Status::Unreviewed => Some(tr!("需要檢查")),
+            Status::Broken => Some(tr!("無法讀取")),
+        };
+        if let Some(s) = state {
+            right = addons::tag(ui, right, cy, s) - 8.0;
+        }
+        let text = |dy: f32| Rect::from_min_max(pos2(r.left() + 46.0, cy + dy - 9.0), pos2(right, cy + dy + 9.0));
+        text_clipped(ui, text(-9.0), Align2::LEFT_CENTER, &a.manifest.name, theme::bold(12.0), color);
+        let about = if a.on && !a.hotkey.is_empty() { format!("{}　{}", a.hotkey, a.manifest.about) } else { a.manifest.about.clone() };
+        text_clipped(ui, text(9.0), Align2::LEFT_CENTER, &about, theme::small(), c.text_dim);
+        if resp.on_hover_text(&a.manifest.about).clicked() && a.status != Status::Broken {
+            act = Some((Action::AddonInfo(a.id.clone()), true));
+        }
+    }
+    if menu::item(ui, Item::new(Pic::Glyph(g::ADD), tr!("新增自訂插件…"))).clicked() {
+        act = Some((Action::Pick(Pick::Plugin), true));
+    }
+    if menu::item(ui, Item::new(Pic::Glyph(g::FOLDER_OPEN), tr!("開啟插件資料夾"))).clicked() {
+        act = Some((Action::OpenDataFolder, true));
+    }
+    // 關掉開關時留在選單裡，其餘的都會開別的視窗
+    if let Some((a, close)) = act {
+        out.push(a);
+        if close {
+            ui.close();
+        }
+    }
 }
 
 /// Windows 11 的切換開關
@@ -1309,22 +1484,31 @@ fn shelf_button(ui: &Ui, bar: Rect, right: f32, id: Id, st: &mut AppState, out: 
     if n > 0 {
         ui.painter().text(pos2(r.left() + 22.0, r.center().y), Align2::LEFT_CENTER, &label, theme::small(), c);
     }
-    if resp.dnd_hover_payload::<Vec<std::path::PathBuf>>().is_some() {
-        ui.painter().rect_stroke(r, 4.0, Stroke::new(1.0, theme::c().accent), egui::StrokeKind::Inside);
-        // 只是記下來，來源不會變
-        crate::backend::drop::offer(true);
-        if let Some(p) = resp.dnd_release_payload::<Vec<std::path::PathBuf>>() {
-            out.push(Action::ShelfAdd(p.to_vec()));
-        }
+    shelf_drop(&resp, r, out);
+    if let Some(panel) = menu::dropdown(&resp, 320.0, |ui| shelf_menu(ui, st, out)) {
+        shelf_drop(&panel, panel.rect, out);
     }
-    menu::dropdown(&resp, 320.0, |ui| shelf_menu(ui, st, out));
-    tip(resp, "暫存籃：把檔案拖到這裡，或在檔案上按右鍵加入");
+    tip(resp, tr!("暫存籃：把檔案拖到這裡，或在檔案上按右鍵加入"));
     r.left() - 2.0
+}
+
+/// 按鈕和打開的面板都可以放檔案進來。
+fn shelf_drop(resp: &Response, frame: Rect, out: &mut Vec<Action>) {
+    if resp.dnd_hover_payload::<Vec<std::path::PathBuf>>().is_none() {
+        return;
+    }
+    let p = resp.ctx.layer_painter(resp.layer_id);
+    p.rect_stroke(frame, 4.0, Stroke::new(1.0, theme::c().accent), egui::StrokeKind::Inside);
+    // 只是記下來，來源不會變
+    crate::backend::drop::offer(true);
+    if let Some(p) = resp.dnd_release_payload::<Vec<std::path::PathBuf>>() {
+        out.push(Action::ShelfAdd(p.to_vec()));
+    }
 }
 
 fn shelf_menu(ui: &mut Ui, st: &mut AppState, out: &mut Vec<Action>) {
     if st.shelf.is_empty() {
-        menu::note(ui, "暫存籃是空的。把檔案拖到這裡收集起來。");
+        menu::note(ui, tr!("暫存籃是空的。把檔案拖到這裡收集起來。"));
         return;
     }
     let here = st.tab().search_active.is_none() && st.tab().location.path().is_some();
@@ -1334,9 +1518,9 @@ fn shelf_menu(ui: &mut Ui, st: &mut AppState, out: &mut Vec<Action>) {
             ui.close();
         }
     };
-    row(ui, Pic::Glyph(g::COPY), "全部複製到這個資料夾", here, Action::ShelfPut { copy: true });
-    row(ui, Pic::Glyph(g::CUT), "全部移動到這個資料夾", here, Action::ShelfPut { copy: false });
-    row(ui, Pic::Glyph(g::DELETE), "清空暫存籃（檔案不會被刪除）", true, Action::ShelfClear);
+    row(ui, Pic::Glyph(g::COPY), tr!("全部複製到這個資料夾"), here, Action::ShelfPut { copy: true });
+    row(ui, Pic::Glyph(g::CUT), tr!("全部移動到這個資料夾"), here, Action::ShelfPut { copy: false });
+    row(ui, Pic::Glyph(g::DELETE), tr!("清空暫存籃（檔案不會被刪除）"), true, Action::ShelfClear);
     menu::separator(ui);
     let px = (16.0 * ui.ctx().pixels_per_point()).round() as u32;
     let max = 200;
@@ -1345,13 +1529,13 @@ fn shelf_menu(ui: &mut Ui, st: &mut AppState, out: &mut Vec<Action>) {
         let ext = p.extension().map(|e| e.to_string_lossy().to_lowercase());
         let tex = st.icons.get(&ext.map_or(IconKey::Folder, IconKey::Ext), px);
         let name = p.file_name().map_or_else(|| p.display().to_string(), |n| n.to_string_lossy().into_owned());
-        let resp = menu::item(ui, Item::new(Pic::Tex(tex, g::FILE), &name).keys("移除"));
+        let resp = menu::item(ui, Item::new(Pic::Tex(tex, g::FILE), &name).keys(tr!("移除")));
         if resp.on_hover_text(p.display().to_string()).clicked() {
             out.push(Action::ShelfRemove(p.clone()));
         }
     }
     if st.shelf.len() > max {
-        menu::note(ui, &format!("…還有 {} 個", st.shelf.len() - max));
+        menu::note(ui, &trf!("…還有 {} 個", st.shelf.len() - max));
     }
 }
 
@@ -1628,9 +1812,9 @@ pub mod menu {
         }
     }
 
-    /// 點擊 `resp` 開關的下拉選單。
-    pub fn dropdown(resp: &Response, width: f32, content: impl FnOnce(&mut Ui)) {
-        show(Popup::menu(resp).gap(4.0), width, content);
+    /// 點擊 `resp` 開關的下拉選單。打開時回傳整個面板。
+    pub fn dropdown(resp: &Response, width: f32, content: impl FnOnce(&mut Ui)) -> Option<Response> {
+        show(Popup::menu(resp).gap(4.0), width, content)
     }
 
     /// 在 `resp` 上按右鍵打開，位置固定在按下的地方。
@@ -1639,8 +1823,9 @@ pub mod menu {
         show(Popup::menu(resp).open_memory(set).at_pointer_fixed(), width, content);
     }
 
-    fn show(popup: Popup<'_>, width: f32, content: impl FnOnce(&mut Ui)) {
-        popup.close_behavior(PopupCloseBehavior::CloseOnClickOutside).show(|ui| body(ui, width, content));
+    fn show(popup: Popup<'_>, width: f32, content: impl FnOnce(&mut Ui)) -> Option<Response> {
+        let r = popup.close_behavior(PopupCloseBehavior::CloseOnClickOutside).show(|ui| body(ui, width, content));
+        r.map(|r| r.response)
     }
 
     fn body(ui: &mut Ui, width: f32, content: impl FnOnce(&mut Ui)) {
@@ -1737,6 +1922,14 @@ pub mod menu {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn extra_addon_buttons_go_into_a_menu() {
+        assert_eq!(fit_buttons(&[50.0, 50.0], 100.0, 30.0), 2);
+        assert_eq!(fit_buttons(&[50.0, 50.0, 50.0], 130.0, 30.0), 2);
+        assert_eq!(fit_buttons(&[50.0, 50.0, 50.0], 129.0, 30.0), 1);
+        assert_eq!(fit_buttons(&[50.0], 40.0, 30.0), 0);
+    }
 
     #[test]
     fn crumbs_collapse_from_left() {

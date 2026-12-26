@@ -1,24 +1,35 @@
 //! 顏色（深色與淺色）、字型、圖示字元。
 
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{Receiver, RecvTimeoutError, TryRecvError, channel};
+use std::sync::{Arc, PoisonError, RwLock};
+use std::time::Duration;
 
 use eframe::egui::{
     self, Color32, CornerRadius, FontData, FontDefinitions, FontFamily, FontId, Stroke, TextStyle, Vec2,
 };
+
+use crate::i18n::{self, Lang};
+use crate::look::{Back, Look, Mode, Part};
 
 const fn rgb(r: u8, g: u8, b: u8) -> Color32 {
     Color32::from_rgb(r, g, b)
 }
 
 /// 一套完整的配色。
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Palette {
+    /// 視窗最底層，永遠不透明；背景圖片畫在它上面
+    pub base: Color32,
+    /// 檔案清單與常用頁
+    pub content: Color32,
+    pub sidebar: Color32,
     pub titlebar: Color32,
     /// 作用中分頁與導覽列
     pub navbar: Color32,
     /// 網址列與搜尋框
     pub field: Color32,
-    /// 指令列、側邊欄、內容
+    /// 指令列、詳細資料窗格
     pub bg: Color32,
     pub status: Color32,
     pub line: Color32,
@@ -64,7 +75,11 @@ pub struct Palette {
 }
 
 /// 從 Windows 11 深色模式截圖取樣
-static DARK: Palette = Palette {
+static DARK: Palette = DARK_PALETTE;
+const DARK_PALETTE: Palette = Palette {
+    base: rgb(0x19, 0x19, 0x19),
+    content: rgb(0x19, 0x19, 0x19),
+    sidebar: rgb(0x19, 0x19, 0x19),
     titlebar: rgb(0x20, 0x20, 0x20),
     navbar: rgb(0x2c, 0x2c, 0x2c),
     field: rgb(0x38, 0x38, 0x38),
@@ -107,6 +122,9 @@ static DARK: Palette = Palette {
 
 /// 沒有淺色截圖可取樣，依 Windows 11 的淺色設計色調配
 static LIGHT: Palette = Palette {
+    base: rgb(0xff, 0xff, 0xff),
+    content: rgb(0xff, 0xff, 0xff),
+    sidebar: rgb(0xff, 0xff, 0xff),
     titlebar: rgb(0xe6, 0xe9, 0xed),
     navbar: rgb(0xf5, 0xf6, 0xf8),
     field: rgb(0xff, 0xff, 0xff),
@@ -147,20 +165,219 @@ static LIGHT: Palette = Palette {
     icon_off: (rgb(0xb4, 0xb4, 0xb4), rgb(0xa9, 0xcb, 0xe6)),
 };
 
+// ───────────── 自訂配色 ─────────────
+
+fn mix(a: Color32, b: Color32, t: f32) -> Color32 {
+    let f = |a: u8, b: u8| (f32::from(a) + (f32::from(b) - f32::from(a)) * t).round().clamp(0.0, 255.0) as u8;
+    rgb(f(a.r(), b.r()), f(a.g(), b.g()), f(a.b(), b.b()))
+}
+
+/// 看起來的亮度，0–1
+pub fn luminance(c: Color32) -> f32 {
+    (f32::from(c.r()) * 0.299 + f32::from(c.g()) * 0.587 + f32::from(c.b()) * 0.114) / 255.0
+}
+
+/// 放在 `c` 上看得清楚的文字顏色
+pub fn text_on(c: Color32) -> Color32 {
+    if contrast(c, Color32::BLACK) > contrast(c, Color32::WHITE) { Color32::BLACK } else { Color32::WHITE }
+}
+
+/// 對比度（WCAG），1–21；內文要 4.5 以上才好讀
+pub fn contrast(a: Color32, b: Color32) -> f32 {
+    let lum = |c: Color32| {
+        let f = |v: u8| {
+            let v = f32::from(v) / 255.0;
+            if v <= 0.04045 { v / 12.92 } else { ((v + 0.055) / 1.055).powf(2.4) }
+        };
+        0.2126 * f(c.r()) + 0.7152 * f(c.g()) + 0.0722 * f(c.b())
+    };
+    let (a, b) = (lum(a), lum(b));
+    (a.max(b) + 0.05) / (a.min(b) + 0.05)
+}
+
+/// 原本配色裡的灰階換成同樣深淺、介於 `bg` 與 `text` 之間的顏色；有色彩的保持不變。
+fn remap(c: Color32, from: (f32, f32), bg: Color32, text: Color32) -> Color32 {
+    let (lo, hi) = (c.r().min(c.g()).min(c.b()), c.r().max(c.g()).max(c.b()));
+    if hi - lo > 24 {
+        return c;
+    }
+    mix(bg, text, (luminance(c) - from.0) / (from.1 - from.0))
+}
+
+impl Palette {
+    fn map(self, f: impl Fn(Color32) -> Color32) -> Palette {
+        Palette {
+            base: f(self.base),
+            content: f(self.content),
+            sidebar: f(self.sidebar),
+            titlebar: f(self.titlebar),
+            navbar: f(self.navbar),
+            field: f(self.field),
+            bg: f(self.bg),
+            status: f(self.status),
+            line: f(self.line),
+            line_soft: f(self.line_soft),
+            nav_selected: f(self.nav_selected),
+            nav_selected_edge: f(self.nav_selected_edge),
+            hover: f(self.hover),
+            pressed: f(self.pressed),
+            selected: f(self.selected),
+            selected_hover: f(self.selected_hover),
+            pill: f(self.pill),
+            pill_hover: f(self.pill_hover),
+            accent: self.accent,
+            on_accent: self.on_accent,
+            text: f(self.text),
+            text_dim: f(self.text_dim),
+            text_disabled: f(self.text_disabled),
+            scrollbar: f(self.scrollbar),
+            menu: f(self.menu),
+            menu_line: f(self.menu_line),
+            menu_hover: f(self.menu_hover),
+            menu_active: f(self.menu_active),
+            close_red: self.close_red,
+            error: self.error,
+            tab_shadow: f(self.tab_shadow),
+            tab_top: f(self.tab_top),
+            separator: f(self.separator),
+            edit: f(self.edit),
+            text_selection: self.text_selection,
+            drive_track: f(self.drive_track),
+            sidebar_pin: f(self.sidebar_pin),
+            sidebar_rule: f(self.sidebar_rule),
+            sidebar_edge: self.sidebar_edge.map(&f),
+            icon: (f(self.icon.0), self.icon.1),
+            icon_off: (f(self.icon_off.0), self.icon_off.1),
+        }
+    }
+
+    fn set_accent(&mut self, a: Color32, light: bool) {
+        self.accent = a;
+        self.on_accent = text_on(a);
+        self.icon.1 = a;
+        self.icon_off.1 = mix(self.base, a, 0.45);
+        self.text_selection = mix(self.base, a, 0.45);
+        if light {
+            self.selected = mix(self.base, a, 0.2);
+            self.selected_hover = mix(self.base, a, 0.28);
+        }
+    }
+}
+
+/// 依使用者的設定算出配色。第二個值是「算不算淺色」，決定灰階與陰影的方向。
+fn build(look: &Look, system_light: bool) -> Current {
+    let scheme = look.scheme();
+    let bg = look.color(Part::Content).or(scheme.map(|s| s.bg));
+    let light = match (bg, look.mode) {
+        // 底色是使用者選的，深淺就由底色決定，文字才看得見
+        (Some(c), _) => luminance(c) > 0.5,
+        (None, Mode::Auto) => system_light,
+        (None, m) => m == Mode::Light,
+    };
+    let original = if light { &LIGHT } else { &DARK };
+    let mut p = *original;
+    let text = look.color(Part::Text).or(scheme.map(|s| s.text));
+    let ink = if bg.is_some() || text.is_some() {
+        let ink = (bg.unwrap_or(p.base), text.unwrap_or(p.text));
+        let range = (luminance(p.base), luminance(p.text));
+        p = p.map(|c| remap(c, range, ink.0, ink.1));
+        Some(ink)
+    } else {
+        None
+    };
+    if let Some(a) = look.color(Part::Accent).or(scheme.map(|s| s.accent)) {
+        p.set_accent(a, light);
+    }
+    if let Some(c) = look.color(Part::Sidebar) {
+        p.sidebar = c;
+    }
+    if let Some(c) = look.color(Part::Titlebar) {
+        p.titlebar = c;
+        p.tab_shadow = mix(c, Color32::BLACK, 0.12);
+    }
+    if let Some(c) = look.color(Part::Navbar) {
+        p.navbar = c;
+        p.tab_top = c;
+        p.field = mix(c, p.text, 0.08);
+    }
+    if let Some(c) = look.color(Part::Status) {
+        p.status = c;
+    }
+    if let Some(c) = look.color(Part::Menu) {
+        p.menu = c;
+        p.menu_line = mix(c, p.text, 0.12);
+        p.menu_hover = mix(c, p.text, 0.08);
+        p.menu_active = mix(c, p.text, 0.05);
+    }
+    if let Some(c) = look.color(Part::Selected) {
+        p.selected = c;
+        p.selected_hover = mix(c, p.text, 0.08);
+        p.nav_selected = c;
+        p.nav_selected_edge = mix(c, p.text, 0.06);
+    }
+    let frame = (p.titlebar, if ink.is_some() { p.line } else if light { rgb(0xbd, 0xc0, 0xc4) } else { p.line });
+    if look.back != Back::None {
+        let k = f32::from(look.cover) / 100.0;
+        // 底色蓋得越少，選取與滑過的底色也跟著透一點，但要一直看得出來
+        let soft = 0.55 + 0.45 * k;
+        p.content = p.content.gamma_multiply(k);
+        for c in [&mut p.selected, &mut p.selected_hover, &mut p.hover, &mut p.pressed] {
+            *c = c.gamma_multiply(soft);
+        }
+        if look.whole {
+            for c in [&mut p.bg, &mut p.sidebar, &mut p.titlebar, &mut p.navbar, &mut p.status] {
+                *c = c.gamma_multiply(k);
+            }
+            for c in [&mut p.field, &mut p.nav_selected, &mut p.nav_selected_edge, &mut p.line, &mut p.separator] {
+                *c = c.gamma_multiply(soft);
+            }
+            p.tab_shadow = Color32::TRANSPARENT;
+            p.sidebar_edge = [Color32::TRANSPARENT, p.line.gamma_multiply(0.5), p.line, Color32::TRANSPARENT];
+        }
+    }
+    Current { palette: p, ink, frame }
+}
+
+#[derive(Clone, Copy)]
+struct Current {
+    palette: Palette,
+    /// 自訂的 (底色, 文字)；`gray` 要跟著換
+    ink: Option<(Color32, Color32)>,
+    /// 視窗頂端 1px 與外框，由系統繪製
+    frame: (Color32, Color32),
+}
+
+static CURRENT: RwLock<Current> = RwLock::new(Current { palette: DARK_PALETTE, ink: None, frame: (Color32::BLACK, Color32::BLACK) });
 static IS_LIGHT: AtomicBool = AtomicBool::new(false);
+
+fn state() -> Current {
+    *CURRENT.read().unwrap_or_else(PoisonError::into_inner)
+}
 
 pub fn is_light() -> bool {
     IS_LIGHT.load(Ordering::Relaxed)
 }
 
 /// 目前的配色
-pub fn c() -> &'static Palette {
-    if is_light() { &LIGHT } else { &DARK }
+pub fn c() -> Palette {
+    CURRENT.read().unwrap_or_else(PoisonError::into_inner).palette
+}
+
+/// 系統標題列與外框的顏色
+pub fn window_frame() -> (Color32, Color32) {
+    state().frame
 }
 
 /// 介面上的灰階（圖示、線條）；`v` 是深色模式的亮度，淺色時反過來。
 pub fn gray(v: u8) -> Color32 {
-    Color32::from_gray(if is_light() { 255 - v } else { v })
+    let g = Color32::from_gray(if is_light() { 255 - v } else { v });
+    match state().ink {
+        Some((bg, text)) => {
+            let p = if is_light() { &LIGHT } else { &DARK };
+            remap(g, (luminance(p.base), luminance(p.text)), bg, text)
+        }
+        None => g,
+    }
 }
 
 /// hover／按下時疊上去的半透明底色
@@ -261,6 +478,10 @@ pub mod g {
     pub const TAG: &str = "\u{E8EC}";
     pub const SHIELD: &str = "\u{EA18}";
     pub const GEAR: &str = "\u{E713}";
+    pub const PUZZLE: &str = "\u{EA86}";
+    pub const PALETTE: &str = "\u{E790}";
+    pub const GLOBE: &str = "\u{E774}";
+    pub const LAYOUT: &str = "\u{E8A9}";
     pub const PLAY: &str = "\u{E768}";
     pub const PAUSE: &str = "\u{E769}";
     pub const VOLUME: &str = "\u{E767}";
@@ -270,13 +491,11 @@ pub mod g {
     pub const RADIO_DOT: &str = "\u{E915}";
 }
 
-pub fn install(ctx: &egui::Context, light: bool) {
-    install_fonts(ctx);
-    apply(ctx, light);
-}
-
-/// 切換深色／淺色並重設 egui 樣式。
-pub fn apply(ctx: &egui::Context, light: bool) {
+/// 套用配色並重設 egui 樣式。
+pub fn apply(ctx: &egui::Context, look: &Look, system_light: bool) {
+    let new = build(look, system_light);
+    let light = luminance(new.palette.base) > 0.5;
+    *CURRENT.write().unwrap_or_else(PoisonError::into_inner) = new;
     IS_LIGHT.store(light, Ordering::Relaxed);
     ctx.set_theme(if light { egui::Theme::Light } else { egui::Theme::Dark });
     let c = c();
@@ -301,7 +520,7 @@ pub fn apply(ctx: &egui::Context, light: bool) {
         let v = &mut s.visuals;
         *v = if light { egui::Visuals::light() } else { egui::Visuals::dark() };
         v.override_text_color = Some(c.text);
-        v.panel_fill = c.bg;
+        v.panel_fill = c.base;
         v.window_fill = c.menu;
         v.window_stroke = Stroke::new(1.0, c.menu_line);
         v.window_corner_radius = CornerRadius::same(8);
@@ -330,8 +549,104 @@ pub fn apply(ctx: &egui::Context, light: bool) {
     });
 }
 
-fn install_fonts(ctx: &egui::Context) {
+/// 讀得懂的字型檔才能用，否則 egui 會直接結束程式。
+pub fn font_ok(bytes: &[u8]) -> bool {
+    use skrifa::MetadataProvider;
+    skrifa::FontRef::from_index(bytes, 0).is_ok_and(|f| f.charmap().has_map() && f.metrics(skrifa::instance::Size::unscaled(), skrifa::instance::LocationRef::default()).units_per_em > 0)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FontError {
+    /// 檔案現在讀不到；可能只是磁碟沒接上
+    Missing,
+    /// 不是字型，或畫不出字
+    Unusable,
+}
+
+impl FontError {
+    pub fn text(self) -> &'static str {
+        match self {
+            FontError::Missing => tr!("讀不到這個字型檔，改用原本的字型。"),
+            FontError::Unusable => tr!("這個字型畫不出文字，改用原本的字型。"),
+        }
+    }
+}
+
+/// 讀進使用者選的字型；空白 = 沒有選。
+fn custom_font(file: &str) -> Result<Option<Vec<u8>>, FontError> {
+    if file.is_empty() {
+        return Ok(None);
+    }
+    let b = std::fs::read(file).map_err(|_| FontError::Missing)?;
+    if crate::backend::fonts::usable(&b) { Ok(Some(b)) } else { Err(FontError::Unusable) }
+}
+
+/// 正在背景讀取的字型。檔案可能在連不上的網路位置，讀取會卡住很久。
+pub struct FontLoad {
+    file: String,
+    /// 讀取失敗時要退回的設定；None = 程式剛啟動
+    before: Option<String>,
+    result: Receiver<Result<Option<Font>, FontError>>,
+}
+
+/// 啟動時最多等這麼久；一般的字型讀得完，畫面就不會先閃一下系統字型
+const FONT_WAIT: Duration = Duration::from_millis(250);
+
+impl FontLoad {
+    pub fn new(ctx: &egui::Context, file: &str, before: Option<String>) -> Self {
+        Self::with(ctx, file, before, custom_font)
+    }
+
+    fn with(ctx: &egui::Context, file: &str, before: Option<String>, read: impl FnOnce(&str) -> Result<Option<Vec<u8>>, FontError> + Send + 'static) -> Self {
+        let (tx, result) = channel();
+        let (name, ctx) = (file.to_owned(), ctx.clone());
+        std::thread::spawn(move || {
+            let _ = tx.send(read(&name).map(|b| b.map(|b| Arc::new(FontData::from_owned(b)))));
+            ctx.request_repaint();
+        });
+        FontLoad { file: file.to_owned(), before, result }
+    }
+
+    /// 還沒好的時候是 None
+    pub fn poll(&self) -> Option<Result<Option<Font>, FontError>> {
+        self.done(self.result.try_recv().map_err(|e| e == TryRecvError::Disconnected))
+    }
+
+    pub fn wait(&self) -> Option<Result<Option<Font>, FontError>> {
+        self.done(self.result.recv_timeout(FONT_WAIT).map_err(|e| e == RecvTimeoutError::Disconnected))
+    }
+
+    fn done(&self, r: Result<Result<Option<Font>, FontError>, bool>) -> Option<Result<Option<Font>, FontError>> {
+        match r {
+            Ok(r) => Some(r),
+            // 解析時當掉的字型
+            Err(true) => Some(Err(FontError::Unusable)),
+            Err(false) => None,
+        }
+    }
+
+    pub fn file(&self) -> &str {
+        &self.file
+    }
+    pub fn before(self) -> Option<String> {
+        self.before
+    }
+}
+
+/// 讀好的字型
+pub type Font = Arc<FontData>;
+
+/// `custom` 是使用者選的字型，排在最前面；缺字時仍由系統的字型補上。
+/// 每個 frame 只能呼叫一次：egui 會忽略和畫面上相同的字型，先換掉再換回來會沒有作用。
+pub fn install_fonts(ctx: &egui::Context, custom: Option<Font>) {
     let mut fonts = FontDefinitions::default();
+    let own: Vec<String> = custom
+        .map(|b| {
+            fonts.font_data.insert("custom".into(), b);
+            "custom".to_owned()
+        })
+        .into_iter()
+        .collect();
     let mut load = |name: &str, file: &str| -> bool {
         match std::fs::read(format!(r"C:\Windows\Fonts\{file}")) {
             Ok(bytes) => {
@@ -348,16 +663,43 @@ fn install_fonts(ctx: &egui::Context) {
         ("jhenghei_bold", "msjhbd.ttc"),
         ("yahei", "msyh.ttc"),
         ("malgun", "malgun.ttf"),
+        ("yugothic", "YuGothR.ttc"),
+        ("meiryo", "meiryo.ttc"),
         ("symbol", "seguisym.ttf"),
         ("fluent", "SegoeIcons.ttf"),
         ("mdl2", "segmdl2.ttf"),
     ];
-    let have: Vec<&str> = candidates.iter().filter(|(n, f)| load(n, f)).map(|(n, _)| *n).collect();
+    // 漢字在各語言的寫法不同，目前語言的字型排在前面；日文字型只有日文時才值得載入
+    let lang = i18n::current();
+    let want = |n: &str| lang == Lang::Ja || !matches!(n, "yugothic" | "meiryo");
+    let local: &[&str] = match lang {
+        Lang::ZhCn => &["yahei"],
+        Lang::Ja => &["yugothic", "meiryo"],
+        Lang::Ko => &["malgun"],
+        _ => &[],
+    };
+    let have: Vec<&str> = candidates.iter().filter(|(n, f)| want(n) && load(n, f)).map(|(n, _)| *n).collect();
     let pick = |names: &[&str]| -> Vec<String> {
-        names.iter().filter(|n| have.contains(n)).map(|n| n.to_string()).collect()
+        let mut v: Vec<&str> = vec![];
+        for n in names {
+            // 插在中文字型前面，但排在 Segoe 後面
+            if n.starts_with("jhenghei") {
+                v.extend(local);
+            }
+            v.push(n);
+        }
+        let mut out: Vec<String> = vec![];
+        for n in v.into_iter().filter(|n| have.contains(n)) {
+            if !out.iter().any(|x| x == n) {
+                out.push(n.to_owned());
+            }
+        }
+        out
     };
     let defaults = fonts.families[&FontFamily::Proportional].clone();
-    let with = |mut v: Vec<String>| {
+    let with = |names: Vec<String>| {
+        let mut v = own.clone();
+        v.extend(names);
         v.extend(defaults.iter().cloned());
         v
     };
@@ -369,7 +711,92 @@ fn install_fonts(ctx: &egui::Context) {
         FontFamily::Name("bold".into()),
         with(pick(&["segoe_bold", "jhenghei_bold", "segoe", "jhenghei", "yahei", "malgun", "symbol"])),
     );
-    fonts.families.insert(FontFamily::Name("icons".into()), with(pick(&["fluent", "mdl2"])));
+    let mut icons = pick(&["fluent", "mdl2"]);
+    icons.extend(defaults.iter().cloned());
+    fonts.families.insert(FontFamily::Name("icons".into()), icons);
     fonts.families.get_mut(&FontFamily::Monospace).unwrap().extend(pick(&["jhenghei", "yahei"]));
     ctx.set_fonts(fonts);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::look::SCHEMES;
+
+    #[test]
+    fn default_look_is_untouched() {
+        for (light, p) in [(false, DARK), (true, LIGHT)] {
+            assert_eq!(build(&Look::default(), light).palette, p);
+        }
+    }
+
+    /// 對比（WCAG）：每一種內建配色，文字放在各種底色上都要看得清楚
+    #[test]
+    fn schemes_are_readable() {
+        for s in &SCHEMES {
+            let p = build(&Look { scheme: s.id.into(), ..Look::default() }, false).palette;
+            for bg in [p.content, p.sidebar, p.titlebar, p.navbar, p.field, p.menu, p.selected, p.selected_hover, p.hover] {
+                assert!(contrast(p.text, bg) > 4.5, "{} 文字 {}", s.id, contrast(p.text, bg));
+            }
+            assert!(contrast(p.text_dim, p.content) > 4.5, "{} 次要文字 {}", s.id, contrast(p.text_dim, p.content));
+            assert!(contrast(p.accent, p.content) > 3.0, "{} 強調色 {}", s.id, contrast(p.accent, p.content));
+            assert!(contrast(p.on_accent, p.accent) > 4.5, "{} 按鈕文字 {}", s.id, contrast(p.on_accent, p.accent));
+        }
+    }
+
+    #[test]
+    fn content_color_decides_light_or_dark() {
+        let mut l = Look { mode: Mode::Dark, ..Look::default() };
+        l.colors[Part::Content as usize] = Some(rgb(0xff, 0xf0, 0xe0));
+        let p = build(&l, false).palette;
+        assert!(luminance(p.base) > 0.5 && luminance(p.text) < 0.3);
+    }
+
+    #[test]
+    fn broken_fonts_are_refused() {
+        assert!(!font_ok(b""));
+        assert!(!font_ok(b"not a font at all"));
+        assert!(!font_ok(&[0, 1, 0, 0, 0, 9, 0, 0, 0, 0, 0, 0, 0, 0]));
+    }
+
+    #[test]
+    fn unusable_fonts_fall_back() {
+        let file = std::env::temp_dir().join(format!("explorer-font-{}.ttf", std::process::id()));
+        let name = file.to_str().unwrap();
+        let _ = std::fs::remove_file(&file); // 上次中途失敗留下的
+        assert_eq!(custom_font(""), Ok(None));
+        assert_eq!(custom_font(name), Err(FontError::Missing));
+        let latin = FontDefinitions::default().font_data["Ubuntu-Light"].font.clone();
+        let good: &[u8] = (*latin).as_ref();
+        std::fs::write(&file, good).unwrap();
+        assert_eq!(custom_font(name), Ok(Some(good.to_vec())));
+        std::fs::write(&file, crate::backend::fonts::tests::hollow(None)).unwrap();
+        assert_eq!(custom_font(name), Err(FontError::Unusable));
+        std::fs::remove_file(&file).unwrap();
+    }
+
+    /// 字型在連不上的網路位置時，視窗不能等它
+    #[test]
+    fn slow_fonts_do_not_block() {
+        let ctx = egui::Context::default();
+        let (go, gate) = channel::<()>();
+        let latin = FontDefinitions::default().font_data["Ubuntu-Light"].font.clone();
+        let start = std::time::Instant::now();
+        let load = FontLoad::with(&ctx, r"\\nas\a.ttf", None, move |_| {
+            let _ = gate.recv();
+            Ok(Some((*latin).as_ref().to_vec()))
+        });
+        assert!(load.wait().is_none() && load.poll().is_none());
+        assert!(start.elapsed() < Duration::from_secs(5));
+        go.send(()).unwrap();
+        let font = loop {
+            match load.poll() {
+                Some(r) => break r.unwrap(),
+                None => std::thread::sleep(Duration::from_millis(5)),
+            }
+        };
+        install_fonts(&ctx, font);
+        ctx.run_ui(egui::RawInput::default(), |_| {}).textures_delta.clear();
+        assert!(ctx.fonts(|f| f.definitions().font_data.contains_key("custom")));
+    }
 }

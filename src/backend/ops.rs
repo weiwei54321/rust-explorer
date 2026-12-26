@@ -38,6 +38,8 @@ pub enum OpKind {
     Extract,
     /// 只解出 ZIP 裡選取的項目
     ExtractItems,
+    /// 自訂插件排好的一串動作
+    Plan,
     Undo,
     Redo,
 }
@@ -60,6 +62,10 @@ enum Step {
     Moved { from: PathBuf, to: PathBuf },
     /// 我們讓它出現的項目；反轉 = 丟到資源回收筒
     Present(PathBuf),
+    /// 我們新增的空資料夾；反轉 = 移除，裡面有別的東西就不動
+    Folder(PathBuf),
+    /// 移除了的空資料夾；反轉 = 重新建立
+    NoFolder(PathBuf),
     /// 在資源回收筒裡的項目；反轉 = 還原。`bin` 是 $Recycle.Bin 內的實際路徑
     Binned { original: PathBuf, bin: Option<PathBuf> },
 }
@@ -115,6 +121,8 @@ pub struct Ops {
     running: usize,
     /// 改了位置的項目，讓標籤之類依路徑記錄的東西能跟著更新
     moved: Vec<(PathBuf, PathBuf)>,
+    /// 剛才的復原或重做一步也沒退成；再按一次就略過，否則更早的步驟永遠輪不到
+    stuck: Option<OpKind>,
 }
 
 impl Ops {
@@ -132,6 +140,7 @@ impl Ops {
             history_queue: VecDeque::new(),
             running: 0,
             moved: vec![],
+            stuck: None,
         }
     }
     /// 系統對話框（進度、衝突、確認）的擁有者視窗
@@ -140,7 +149,7 @@ impl Ops {
     }
     pub fn poll(&mut self) -> Vec<OpEvent> {
         let mut out = vec![];
-        while let Ok((kind, job)) = self.rx.try_recv() {
+        while let Ok((kind, mut job)) = self.rx.try_recv() {
             if !matches!(kind, OpKind::Undo | OpKind::Redo) {
                 self.running = self.running.saturating_sub(1);
             }
@@ -153,6 +162,21 @@ impl Ops {
                 })
                 .collect();
             self.moved.append(&mut moved);
+            let before = self.stuck.take();
+            if let (OpKind::Undo | OpKind::Redo, OpEvent::Failed { message, .. }) = (kind, &mut job.event)
+                && job.steps.is_empty()
+                && !job.leftover.is_empty()
+            {
+                // 連按的後面幾下是在看到訊息之前按的，不能當成同意略過
+                self.history_queue.clear();
+                if before == Some(kind) {
+                    job.leftover.clear();
+                    *message = trf!("{}（已略過這一步）", message);
+                } else {
+                    self.stuck = Some(kind);
+                    *message = trf!("{}（再按一次會略過這一步）", message);
+                }
+            }
             match kind {
                 OpKind::Undo | OpKind::Redo => {
                     self.history_busy = false;
@@ -198,14 +222,14 @@ impl Ops {
         shared.active.fetch_add(1, Ordering::SeqCst);
         let run = move || {
             let out = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| sta(|| job(env, &shared))))
-                .unwrap_or_else(|_| JobOut::failed(kind, "操作發生未預期的錯誤"));
+                .unwrap_or_else(|_| JobOut::failed(kind, tr!("操作發生未預期的錯誤")));
             let _ = tx.send((kind, out));
             shared.active.fetch_sub(1, Ordering::SeqCst);
             ctx.request_repaint();
         };
         if std::thread::Builder::new().name(format!("op-{kind:?}")).spawn(run).is_err() {
             self.shared.active.fetch_sub(1, Ordering::SeqCst);
-            let _ = self.tx.send((kind, JobOut::failed(kind, "無法建立背景執行緒")));
+            let _ = self.tx.send((kind, JobOut::failed(kind, tr!("無法建立背景執行緒"))));
         }
     }
 
@@ -225,6 +249,15 @@ impl Ops {
     /// 一次改很多個名稱；整批算一個復原步驟
     pub fn rename_many(&mut self, items: Vec<(PathBuf, String)>) {
         self.spawn(OpKind::Rename, move |env, _| rename_many_job(env, items));
+    }
+    /// 依序執行自訂插件的動作；整批算一個復原步驟，其中一個失敗就停在那裡。
+    /// `then` 在背景執行緒呼叫，true = 全部成功。
+    pub fn run_plan(&mut self, steps: Vec<Planned>, guard: Bounds, then: impl FnOnce(bool) + Send + 'static) {
+        self.spawn(OpKind::Plan, move |env, _| {
+            let out = plan_job(env, steps, &guard);
+            then(matches!(out.event, OpEvent::Done { .. }));
+            out
+        });
     }
     pub fn new_folder(&mut self, dir: PathBuf) {
         self.spawn(OpKind::NewFolder, move |env, _| new_job(env, dir, true));
@@ -362,7 +395,7 @@ fn plain_path(p: &Path) -> String {
 }
 
 /// 比較路徑用的鍵：不分大小寫、忽略結尾反斜線
-fn key(p: &Path) -> String {
+pub(super) fn key(p: &Path) -> String {
     plain_path(p).trim_end_matches('\\').to_lowercase()
 }
 
@@ -416,34 +449,34 @@ fn is_cancel(hr: HRESULT) -> bool {
 fn hr_message(hr: HRESULT) -> String {
     let s = match hr {
         COPYENGINE_E_ACCESS_DENIED_SRC | COPYENGINE_E_ACCESS_DENIED_DEST | COPYENGINE_E_ACCESSDENIED_READONLY => {
-            "沒有權限執行這個操作"
+            tr!("沒有權限執行這個操作")
         }
-        COPYENGINE_E_REQUIRES_ELEVATION => "需要系統管理員權限",
-        COPYENGINE_E_SHARING_VIOLATION_SRC | COPYENGINE_E_SHARING_VIOLATION_DEST => "檔案正由另一個程式使用",
-        COPYENGINE_E_PATH_NOT_FOUND_SRC | COPYENGINE_E_CANT_REACH_SOURCE => "找不到來源項目",
-        COPYENGINE_E_PATH_NOT_FOUND_DEST => "找不到目的地資料夾",
-        COPYENGINE_E_DISK_FULL | COPYENGINE_E_DISK_FULL_CLEAN | COPYENGINE_E_REMOVABLE_FULL => "磁碟空間不足",
-        COPYENGINE_E_SAME_FILE => "來源與目的地是同一個檔案",
-        COPYENGINE_E_DEST_SUBTREE | COPYENGINE_E_DEST_SAME_TREE => "目的地資料夾是來源資料夾本身或其子資料夾",
+        COPYENGINE_E_REQUIRES_ELEVATION => tr!("需要系統管理員權限"),
+        COPYENGINE_E_SHARING_VIOLATION_SRC | COPYENGINE_E_SHARING_VIOLATION_DEST => tr!("檔案正由另一個程式使用"),
+        COPYENGINE_E_PATH_NOT_FOUND_SRC | COPYENGINE_E_CANT_REACH_SOURCE => tr!("找不到來源項目"),
+        COPYENGINE_E_PATH_NOT_FOUND_DEST => tr!("找不到目的地資料夾"),
+        COPYENGINE_E_DISK_FULL | COPYENGINE_E_DISK_FULL_CLEAN | COPYENGINE_E_REMOVABLE_FULL => tr!("磁碟空間不足"),
+        COPYENGINE_E_SAME_FILE => tr!("來源與目的地是同一個檔案"),
+        COPYENGINE_E_DEST_SUBTREE | COPYENGINE_E_DEST_SAME_TREE => tr!("目的地資料夾是來源資料夾本身或其子資料夾"),
         COPYENGINE_E_ALREADY_EXISTS_NORMAL
         | COPYENGINE_E_ALREADY_EXISTS_READONLY
         | COPYENGINE_E_ALREADY_EXISTS_SYSTEM
         | COPYENGINE_E_ALREADY_EXISTS_FOLDER
         | COPYENGINE_E_FILE_IS_FLD_DEST
-        | COPYENGINE_E_FLD_IS_FILE_DEST => "目的地已有同名的項目",
+        | COPYENGINE_E_FLD_IS_FILE_DEST => tr!("目的地已有同名的項目"),
         COPYENGINE_E_PATH_TOO_DEEP_SRC
         | COPYENGINE_E_PATH_TOO_DEEP_DEST
         | COPYENGINE_E_NEWFILE_NAME_TOO_LONG
         | COPYENGINE_E_NEWFOLDER_NAME_TOO_LONG
-        | COPYENGINE_E_RECYCLE_PATH_TOO_LONG => "檔名或路徑太長",
-        COPYENGINE_E_FILE_TOO_LARGE => "檔案太大，目的地檔案系統無法存放",
+        | COPYENGINE_E_RECYCLE_PATH_TOO_LONG => tr!("檔名或路徑太長"),
+        COPYENGINE_E_FILE_TOO_LARGE => tr!("檔案太大，目的地檔案系統無法存放"),
         COPYENGINE_E_RECYCLE_FORCE_NUKE | COPYENGINE_E_RECYCLE_SIZE_TOO_BIG | COPYENGINE_E_RECYCLE_BIN_NOT_FOUND => {
-            "這個位置無法使用資源回收筒"
+            tr!("這個位置無法使用資源回收筒")
         }
         _ => {
             let m = hr.message();
             let m = m.trim();
-            return if m.is_empty() { format!("操作失敗（0x{:08X}）", hr.0) } else { m.to_owned() };
+            return if m.is_empty() { trf!("操作失敗（0x{}）", format!("{:08X}", hr.0)) } else { m.to_owned() };
         }
     };
     s.to_owned()
@@ -527,7 +560,7 @@ impl Sink {
             let k = key(&src);
             // 只改大小寫的重新命名，目的地就是自己
             if self.guard.no_overwrite.get(&k).is_some_and(|t| key(t) != k && exists(t)) {
-                self.log.borrow_mut().refused = Some("目的地已有同名的項目，已停止以免覆蓋");
+                self.log.borrow_mut().refused = Some(tr!("目的地已有同名的項目，已停止以免覆蓋"));
                 return E_ABORT;
             }
         }
@@ -536,7 +569,7 @@ impl Sink {
     fn check_delete(&self, flags: u32) -> HRESULT {
         // 引擎判斷這個項目無法回收時，不會帶這個旗標
         if self.guard.must_recycle && flags & TSF_DELETE_RECYCLE_IF_POSSIBLE.0 as u32 == 0 {
-            self.log.borrow_mut().refused = Some("這個位置無法使用資源回收筒，已停止以免永久刪除");
+            self.log.borrow_mut().refused = Some(tr!("這個位置無法使用資源回收筒，已停止以免永久刪除"));
             return E_ABORT;
         }
         S_OK
@@ -785,7 +818,7 @@ fn in_dir(dir: &Path, new: &Path) -> PathBuf {
 fn copy_job(env: Env, src: Vec<PathBuf>, dest: PathBuf) -> JobOut {
     let kind = OpKind::Copy;
     if !dest.is_dir() {
-        return JobOut::failed(kind, "找不到目的地資料夾");
+        return JobOut::failed(kind, tr!("找不到目的地資料夾"));
     }
     // FOF_RENAMEONCOLLISION 對整批有效，所以「複製到原資料夾」要與一般複製分開執行
     let dk = key(&dest);
@@ -831,7 +864,7 @@ fn existing_targets(src: &[PathBuf], dest: &Path, renaming: bool) -> HashSet<Str
 fn move_job(env: Env, src: Vec<PathBuf>, dest: PathBuf) -> JobOut {
     let kind = OpKind::Move;
     if !dest.is_dir() {
-        return JobOut::failed(kind, "找不到目的地資料夾");
+        return JobOut::failed(kind, tr!("找不到目的地資料夾"));
     }
     // 移動到原本的資料夾：不做事，但仍回報完成讓畫面更新
     let dk = key(&dest);
@@ -875,7 +908,7 @@ fn binned(log: &Log, paths: &[PathBuf]) -> Record {
 fn rename_job(env: Env, path: PathBuf, name: String) -> JobOut {
     let kind = OpKind::Rename;
     if name.trim().is_empty() || name.contains(['\\', '/', ':', '*', '?', '"', '<', '>', '|']) {
-        return JobOut::failed(kind, "檔案名稱無效");
+        return JobOut::failed(kind, tr!("檔案名稱無效"));
     }
     let target = path.parent().map(|d| d.join(&name));
     let taken = target.as_ref().is_some_and(|t| key(t) != key(&path) && exists(t));
@@ -904,7 +937,7 @@ fn rename_many_job(env: Env, items: Vec<(PathBuf, String)>) -> JobOut {
     let sources: HashSet<String> = items.iter().map(|(p, _)| key(p)).collect();
     for (p, name) in items {
         if let Some(m) = bad_name(&name) {
-            return JobOut::failed(kind, format!("「{name}」{m}"));
+            return JobOut::failed(kind, trf!("「{}」{}", name, m));
         }
         let Some(to) = p.parent().map(|d| d.join(&name)) else { continue };
         if to == p {
@@ -913,10 +946,10 @@ fn rename_many_job(env: Env, items: Vec<(PathBuf, String)>) -> JobOut {
             continue;
         }
         if !seen.insert(key(&to)) {
-            return JobOut::failed(kind, format!("有兩個以上的項目會叫做「{name}」"));
+            return JobOut::failed(kind, trf!("有兩個以上的項目會叫做「{}」", name));
         }
         if exists(&to) && !sources.contains(&key(&to)) {
-            return JobOut::failed(kind, format!("已經有名為「{name}」的項目"));
+            return JobOut::failed(kind, trf!("已經有名為「{}」的項目", name));
         }
         plan.push((p, to));
     }
@@ -983,14 +1016,197 @@ fn rename_many_job(env: Env, items: Vec<(PathBuf, String)>) -> JobOut {
     JobOut { event, steps, leftover: vec![] }
 }
 
+/// 自訂插件的檔案動作；別的動作不會送到這裡
+use crate::script::{Guard as Bounds, Step as Planned};
+
+/// 取出接下來可以一起做的同類動作：名稱可以互換，進度也只顯示一次。
+///
+/// 每一批動手前才檢查有沒有經由連結跑到外面，所以同一批裡不能有會改變後面路徑意義的動作。
+/// 只合併同一個資料夾裡的項目，而且上層都沒有在這一批出現過；看不出來時就另開一批。
+fn next_batch(steps: &mut std::iter::Peekable<std::vec::IntoIter<Planned>>) -> Vec<Planned> {
+    use Planned::*;
+    fn from(s: &Planned) -> Option<(&PathBuf, Option<&PathBuf>)> {
+        match s {
+            Rename(p, _) | Recycle(p) | Replace(p, _) => Some((p, None)),
+            CopyTo(p, d) | MoveTo(p, d) => Some((p, Some(d))),
+            _ => None,
+        }
+    }
+    let mut v: Vec<Planned> = steps.next().into_iter().collect();
+    let Some((first, dest)) = v.first().and_then(from).map(|(p, d)| (p.clone(), d.cloned())) else { return v };
+    // 這一批會動到的項目，和它們共同的上層
+    let mut touched: HashSet<String> = HashSet::new();
+    let mut above: Vec<String> = vec![];
+    for a in first.ancestors().skip(1).chain(dest.iter().flat_map(|d| d.ancestors())) {
+        let Some(k) = super::places::sure_form(a) else { return v };
+        above.push(k);
+    }
+    let mut touch = |s: &Planned| -> bool {
+        for p in from(s).map(|x| x.0.clone()).into_iter().chain(s.makes()) {
+            let Some(k) = super::places::sure_form(&p) else { return false };
+            if above.contains(&k) {
+                return false;
+            }
+            touched.insert(k);
+        }
+        true
+    };
+    let mut more = touch(&v[0]);
+    while more {
+        let next = steps.next_if(|s| {
+            std::mem::discriminant(&v[0]) == std::mem::discriminant(s)
+                && from(s).is_some_and(|(p, d)| p.parent() == first.parent() && d == dest.as_ref() && exists(p))
+        });
+        let Some(s) = next else { break };
+        // 這一步可能改變後面的，但不影響它自己和前面的
+        more = touch(&s);
+        v.push(s);
+    }
+    v
+}
+
+fn plan_job(env: Env, steps: Vec<Planned>, guard: &Bounds) -> JobOut {
+    let kind = OpKind::Plan;
+    let (mut record, mut created) = (vec![], vec![]);
+    let mut steps = steps.into_iter().peekable();
+    while steps.peek().is_some() {
+        let batch = next_batch(&mut steps);
+        // 排好計畫之後，前面的動作或別的程式都可能讓同一個路徑指到別處
+        if let Some(message) = batch.iter().find_map(|s| guard.check(s).err()) {
+            return JobOut { event: OpEvent::Failed { kind, message }, steps: record, leftover: vec![] };
+        }
+        let sources = |v: &[Planned]| -> Vec<PathBuf> {
+            let from = |s: &Planned| match s {
+                Planned::CopyTo(p, _) | Planned::MoveTo(p, _) | Planned::Recycle(p) => Some(p.clone()),
+                _ => None,
+            };
+            v.iter().filter_map(from).collect()
+        };
+        let out = match &batch[0] {
+            Planned::Rename(..) => {
+                let item = |s| if let Planned::Rename(p, n) = s { Some((p, n)) } else { None };
+                rename_many_job(env, batch.into_iter().filter_map(item).collect())
+            }
+            Planned::CopyTo(_, d) => copy_job(env, sources(&batch), d.clone()),
+            Planned::MoveTo(_, d) => move_job(env, sources(&batch), d.clone()),
+            Planned::Recycle(_) => delete_job(env, sources(&batch), false),
+            Planned::NewFolder(p) if p.is_dir() => continue,
+            Planned::NewFolder(p) => made(kind, p, true, fs::create_dir(p)),
+            Planned::WriteText(p, t) => made(kind, p, false, write_new(p, t.as_bytes())),
+            Planned::WriteBytes(p, b) => made(kind, p, false, write_new(p, b)),
+            Planned::Replace(..) => {
+                let item = |s| if let Planned::Replace(p, b) = s { Some((p, b)) } else { None };
+                replace_job(env, batch.into_iter().filter_map(item).collect())
+            }
+            _ => continue,
+        };
+        record.extend(out.steps);
+        match out.event {
+            OpEvent::Done { created: c, .. } => created.extend(c),
+            OpEvent::Failed { message, .. } => {
+                return JobOut { event: OpEvent::Failed { kind, message }, steps: record, leftover: vec![] };
+            }
+            OpEvent::Cancelled => return JobOut { event: OpEvent::Cancelled, steps: record, leftover: vec![] },
+        }
+    }
+    JobOut::done(kind, created, record)
+}
+
+/// 用新內容取代現有的檔案。舊檔一定先進資源回收筒，進不去就不取代；復原時會換回舊檔。
+fn replace_job(env: Env, items: Vec<(PathBuf, Arc<Vec<u8>>)>) -> JobOut {
+    use windows::Win32::Storage::FileSystem::{MOVE_FILE_FLAGS, MoveFileExW};
+    static SEQ: AtomicUsize = AtomicUsize::new(1);
+    let kind = OpKind::Plan;
+    // 同一個檔案寫了好幾次時，只有最後一次算數
+    let mut last: Vec<(PathBuf, Arc<Vec<u8>>)> = vec![];
+    for (p, b) in items {
+        last.retain(|(q, _)| key(q) != key(&p));
+        last.push((p, b));
+    }
+    let mut message = None;
+    let mut ready: Vec<(PathBuf, PathBuf)> = vec![];
+    for (p, b) in last {
+        if !p.is_file() {
+            message = Some(trf!("找不到「{}」", file_name(&p)));
+            break;
+        }
+        // 先完整寫好新內容；磁碟滿了之類的錯誤發生在這裡，舊檔還沒動到
+        let tmp = p.with_file_name(format!("~replace-{}-{}", std::process::id(), SEQ.fetch_add(1, Ordering::Relaxed)));
+        let r = write_new(&tmp, &b);
+        ready.push((p, tmp));
+        if let Err(e) = r {
+            message = Some(trf!("無法寫入「{}」：{}", file_name(&ready[ready.len() - 1].0), io_message(&e)));
+            break;
+        }
+    }
+    if message.is_some() {
+        ready.iter().for_each(|(_, tmp)| _ = fs::remove_file(tmp));
+        return JobOut::failed(kind, message.unwrap_or_default());
+    }
+
+    let acts: Vec<Act> = ready.iter().map(|(p, _)| Act::Delete { src: p.clone() }).collect();
+    let log = perform(env, RECYCLE, Guard { must_recycle: true, ..Default::default() }, &acts);
+    let (mut old, mut new, mut created) = (vec![], vec![], vec![]);
+    for (p, tmp) in ready {
+        let Some(bin) = log.new_path(&p) else {
+            let _ = fs::remove_file(&tmp);
+            message.get_or_insert_with(|| trf!("無法把「{}」原本的內容留在資源回收筒，所以沒有取代它", file_name(&p)));
+            continue;
+        };
+        let binned = Step::Binned { original: p.clone(), bin: Some(bin.clone()) };
+        // 沒有加覆蓋旗標：這段時間內又出現同名檔案時會失敗，不會蓋掉它
+        let moved = unsafe { MoveFileExW(PCWSTR(wide(&tmp).as_ptr()), PCWSTR(wide(&p).as_ptr()), MOVE_FILE_FLAGS(0)) };
+        if moved.is_ok() {
+            old.push(binned);
+            new.push(Step::Present(p.clone()));
+            created.push(p);
+            continue;
+        }
+        let _ = fs::remove_file(&tmp);
+        message.get_or_insert_with(|| trf!("無法取代「{}」", file_name(&p)));
+        let mut back = Inverted::default();
+        invert_binned(env, kind, vec![binned], &mut back);
+        // 放不回去的還在資源回收筒，留著讓使用者能復原
+        old.extend(back.leftover);
+    }
+    old.extend(new);
+    let event = match message {
+        Some(message) => OpEvent::Failed { kind, message },
+        None => OpEvent::Done { kind, created },
+    };
+    JobOut { event, steps: old, leftover: vec![] }
+}
+
+/// 檢查之後可能又多了同名的檔案，所以在這裡保證不覆蓋。
+fn write_new(p: &Path, b: &[u8]) -> std::io::Result<()> {
+    use std::io::Write;
+    let mut f = fs::OpenOptions::new().write(true).create_new(true).open(p)?;
+    f.write_all(b).inspect_err(|_| {
+        // 磁碟滿了之類的；不留下寫到一半的檔案
+        drop(f);
+        let _ = fs::remove_file(p);
+    })
+}
+
+fn new_step(p: PathBuf, folder: bool) -> Step {
+    if folder { Step::Folder(p) } else { Step::Present(p) }
+}
+
+fn made(kind: OpKind, p: &Path, folder: bool, r: std::io::Result<()>) -> JobOut {
+    match r {
+        Ok(()) => JobOut::done(kind, vec![p.to_path_buf()], vec![new_step(p.to_path_buf(), folder)]),
+        Err(e) => JobOut::failed(kind, trf!("無法建立「{}」：{}", p.display(), io_message(&e))),
+    }
+}
+
 /// 不能當成檔名的原因
 pub fn bad_name(name: &str) -> Option<&'static str> {
     if name.trim().is_empty() {
-        Some("不能是空白")
+        Some(tr!("不能是空白"))
     } else if name.contains(['\\', '/', ':', '*', '?', '"', '<', '>', '|']) || name.chars().any(|c| c < ' ') {
-        Some("不能包含 \\ / : * ? \" < > |")
+        Some(tr!("不能包含 \\ / : * ? \" < > |"))
     } else if name.ends_with(['.', ' ']) {
-        Some("結尾不能是句點或空白")
+        Some(tr!("結尾不能是句點或空白"))
     } else {
         None
     }
@@ -998,7 +1214,7 @@ pub fn bad_name(name: &str) -> Option<&'static str> {
 
 fn new_job(env: Env, dir: PathBuf, folder: bool) -> JobOut {
     let (kind, stem, ext) =
-        if folder { (OpKind::NewFolder, "新增資料夾", "") } else { (OpKind::NewFile, "新增 文字文件", ".txt") };
+        if folder { (OpKind::NewFolder, tr!("新增資料夾"), "") } else { (OpKind::NewFile, tr!("新增 文字文件"), ".txt") };
     for n in 1..10_000 {
         let name = numbered(stem, ext, n);
         let p = dir.join(&name);
@@ -1009,19 +1225,19 @@ fn new_job(env: Env, dir: PathBuf, folder: bool) -> JobOut {
             fs::OpenOptions::new().write(true).create_new(true).open(&p).map(drop)
         };
         match r {
-            Ok(()) => return JobOut::done(kind, vec![p.clone()], vec![Step::Present(p)]),
+            Ok(()) => return JobOut::done(kind, vec![p.clone()], vec![new_step(p, folder)]),
             Err(_) if exists(&p) => continue,
             // 受保護的位置交給系統處理提升權限
             Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied && !env.quiet => {
                 let log = perform_new(env, &dir, &name, folder);
                 let ok = exists(&p);
-                let steps = if ok { vec![Step::Present(p.clone())] } else { vec![] };
+                let steps = if ok { vec![new_step(p.clone(), folder)] } else { vec![] };
                 return JobOut { event: log.event(kind, vec![p], ok), steps, leftover: vec![] };
             }
             Err(e) => return JobOut::failed(kind, io_message(&e)),
         }
     }
-    JobOut::failed(kind, "無法產生不重複的名稱")
+    JobOut::failed(kind, tr!("無法產生不重複的名稱"))
 }
 
 fn perform_new(env: Env, dir: &Path, name: &str, folder: bool) -> Log {
@@ -1059,23 +1275,34 @@ struct Inverted {
 
 fn invert_job(env: Env, kind: OpKind, rec: Record) -> JobOut {
     let mut out = Inverted::default();
-    let (mut moved, mut present, mut binned) = (vec![], vec![], vec![]);
-    for s in rec.into_iter().rev() {
-        match s {
-            Step::Moved { .. } => moved.push(s),
-            Step::Present(_) => present.push(s),
-            Step::Binned { .. } => binned.push(s),
+    // 照發生順序倒著退：插件的一批動作會混合好幾種，後面的常常依賴前面的。相鄰的同類一起做
+    let mut rest = rec.into_iter().rev().peekable();
+    while let Some(s) = rest.next() {
+        let kind_of = std::mem::discriminant(&s);
+        let mut run = vec![s];
+        while let Some(s) = rest.next_if(|s| std::mem::discriminant(s) == kind_of) {
+            run.push(s);
+        }
+        match run[0] {
+            Step::Moved { .. } => invert_moved(env, kind, run, &mut out),
+            Step::Present(_) => invert_present(env, kind, run, &mut out),
+            Step::Binned { .. } => invert_binned(env, kind, run, &mut out),
+            Step::Folder(_) | Step::NoFolder(_) => invert_folder(env, kind, run, &mut out),
+        }
+        if out.event.is_some() || !out.leftover.is_empty() {
+            // 失敗、取消，或有東西退不回去：更早的步驟先不動，之後可以再試
+            if out.event.is_none() && out.stale.is_empty() && rest.peek().is_some() {
+                out.stale.push(tr!("有項目沒有放回原位，其餘的先不動").into());
+            }
+            out.leftover.extend(rest);
+            break;
         }
     }
-    invert_moved(env, kind, moved, &mut out);
-    invert_present(env, kind, present, &mut out);
-    invert_binned(env, kind, binned, &mut out);
     let event = match out.event {
         Some(e) => e,
         None if !out.stale.is_empty() => {
-            let verb = if kind == OpKind::Undo { "復原" } else { "重做" };
-            let more = if out.stale.len() > 1 { format!("（另有 {} 個項目）", out.stale.len() - 1) } else { String::new() };
-            OpEvent::Failed { kind, message: format!("無法{verb}：{}{more}", out.stale[0]) }
+                let more = if out.stale.len() > 1 { trf!("（另有 {} 個項目）", out.stale.len() - 1) } else { String::new() };
+            OpEvent::Failed { kind, message: if kind == OpKind::Undo { trf!("無法復原：{}{}", out.stale[0], more) } else { trf!("無法重做：{}{}", out.stale[0], more) } }
         }
         None => OpEvent::Done { kind, created: out.created },
     };
@@ -1087,10 +1314,10 @@ fn invert_job(env: Env, kind: OpKind, rec: Record) -> JobOut {
 /// 搬回原處前的檢查
 fn check_target(target: &Path, from: Option<&Path>) -> Result<(), String> {
     if !target.parent().is_some_and(Path::is_dir) {
-        return Err(format!("「{}」原本所在的資料夾已不存在", file_name(target)));
+        return Err(trf!("「{}」原本所在的資料夾已不存在", file_name(target)));
     }
     if from.is_none_or(|f| key(f) != key(target)) && exists(target) {
-        return Err(format!("原位置已有「{}」", file_name(target)));
+        return Err(trf!("原位置已有「{}」", file_name(target)));
     }
     Ok(())
 }
@@ -1146,9 +1373,16 @@ fn invert_moved(env: Env, kind: OpKind, steps: Record, out: &mut Inverted) {
     let mut batch = vec![];
     let mut guard = Guard::default();
     let mut busy: HashSet<String> = HashSet::new();
+    // 放不回去的項目；它們的上層資料夾要留在原地，之後再試才找得到路
+    let mut kept: Vec<PathBuf> = vec![];
     let mut steps = steps.into_iter();
     while let Some(s) = steps.next() {
         let Step::Moved { from, to } = &s else { continue };
+        if kept.iter().any(|k| k.ancestors().any(|a| key(a) == key(from) || key(a) == key(to))) {
+            kept.extend([from.clone(), to.clone()]);
+            out.leftover.push(s);
+            continue;
+        }
         // 這一步可能要等前面的做完才成立：批次改名會接續使用彼此的名稱，資料夾搬回來後裡面的東西才找得到
         if [from, to].iter().any(|p| p.ancestors().any(|a| busy.contains(&key(a)))) {
             let before = out.leftover.len();
@@ -1162,9 +1396,14 @@ fn invert_moved(env: Env, kind: OpKind, steps: Record, out: &mut Inverted) {
             }
         }
         busy.extend([key(from), key(to)]);
-        let ok = if exists(to) { check_target(from, Some(to)) } else { Err(format!("找不到「{}」", file_name(to))) };
+        let ok = if exists(to) { check_target(from, Some(to)) } else { Err(trf!("找不到「{}」", file_name(to))) };
         if let Err(m) = ok {
             out.stale.push(m);
+            if exists(to) {
+                // 原位置空出來後可以再試
+                kept.extend([from.clone(), to.clone()]);
+                out.leftover.push(s);
+            }
             continue;
         }
         let (Some(dir), Some(name)) = (from.parent(), from.file_name()) else { continue };
@@ -1181,12 +1420,47 @@ fn invert_moved(env: Env, kind: OpKind, steps: Record, out: &mut Inverted) {
     run_batch(env, kind, FILEOPERATION_FLAGS(0), guard, batch, out, make);
 }
 
+fn invert_folder(env: Env, kind: OpKind, steps: Record, out: &mut Inverted) {
+    for s in steps {
+        match s {
+            // 只會移除空的，所以不會弄丟後來放進去的東西
+            Step::Folder(p) => match fs::remove_dir(&p) {
+                Ok(()) => out.steps.push(Step::NoFolder(p)),
+                Err(e) if e.kind() == std::io::ErrorKind::DirectoryNotEmpty => {
+                    out.stale.push(trf!("「{}」裡面還有其他項目，所以留著", file_name(&p)));
+                }
+                // 受保護的位置交給系統處理提升權限
+                Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied && fs::read_dir(&p).is_ok_and(|mut d| d.next().is_none()) => {
+                    invert_present(env, kind, vec![Step::Present(p)], out);
+                }
+                Err(e) => {
+                    out.stale.push(trf!("無法移除「{}」：{}", file_name(&p), io_message(&e)));
+                    if exists(&p) {
+                        out.leftover.push(Step::Folder(p));
+                    }
+                }
+            },
+            Step::NoFolder(p) => match fs::create_dir(&p) {
+                Ok(()) => {
+                    out.created.push(p.clone());
+                    out.steps.push(Step::Folder(p));
+                }
+                Err(e) => {
+                    out.stale.push(trf!("無法建立「{}」：{}", p.display(), io_message(&e)));
+                    out.leftover.push(Step::NoFolder(p));
+                }
+            },
+            _ => {}
+        }
+    }
+}
+
 fn invert_present(env: Env, kind: OpKind, steps: Record, out: &mut Inverted) {
     let mut batch = vec![];
     for s in steps {
         let Step::Present(p) = &s else { continue };
         if !exists(p) {
-            out.stale.push(format!("找不到「{}」", file_name(p)));
+            out.stale.push(trf!("找不到「{}」", file_name(p)));
             continue;
         }
         let p = p.clone();
@@ -1206,7 +1480,7 @@ fn invert_binned(env: Env, kind: OpKind, steps: Record, out: &mut Inverted) {
     let bin = match BinIndex::load(&steps) {
         Ok(b) => b,
         Err(e) => {
-            out.event = Some(OpEvent::Failed { kind, message: format!("無法讀取資源回收筒：{}", hr_message(e.code())) });
+            out.event = Some(OpEvent::Failed { kind, message: trf!("無法讀取資源回收筒：{}", hr_message(e.code())) });
             out.leftover.extend(steps);
             return;
         }
@@ -1216,7 +1490,7 @@ fn invert_binned(env: Env, kind: OpKind, steps: Record, out: &mut Inverted) {
     for s in steps {
         let Step::Binned { original, bin: loc } = &s else { continue };
         let Some((item, path)) = bin.find(original, loc.as_deref()) else {
-            out.stale.push(format!("「{}」已不在資源回收筒中", file_name(original)));
+            out.stale.push(trf!("「{}」已不在資源回收筒中", file_name(original)));
             continue;
         };
         if let Err(m) = check_target(original, None) {
@@ -1377,7 +1651,7 @@ mod archive {
     /// 執行子程式並等待；登記到 `shared` 讓程式結束時能中止它
     fn run(shared: &Arc<Shared>, mut cmd: Command, input: Option<Vec<u8>>) -> std::io::Result<Output> {
         let closing = || shared.closing.load(Ordering::SeqCst);
-        let aborted = || std::io::Error::other("程式正在結束");
+        let aborted = || std::io::Error::other(tr!("程式正在結束"));
         if closing() {
             return Err(aborted());
         }
@@ -1488,15 +1762,15 @@ mod archive {
     pub(super) fn compress_job(shared: &Arc<Shared>, paths: Vec<PathBuf>) -> JobOut {
         let kind = OpKind::Compress;
         if let Some(p) = paths.iter().find(|p| !exists(p)) {
-            return JobOut::failed(kind, format!("找不到「{}」", file_name(p)));
+            return JobOut::failed(kind, trf!("找不到「{}」", file_name(p)));
         }
         // 搜尋結果可能跨資料夾：放在最上層的那個，輸出檔才不會落在被壓縮的資料夾裡
         let Some(dir) = paths.iter().filter_map(|p| p.parent()).min_by_key(|d| d.components().count()) else {
-            return JobOut::failed(kind, "無法壓縮這個項目");
+            return JobOut::failed(kind, tr!("無法壓縮這個項目"));
         };
         let mut seen = HashSet::new();
         if let Some(p) = paths.iter().find(|p| !seen.insert(file_name(p).to_lowercase())) {
-            return JobOut::failed(kind, format!("選取的項目中有多個「{}」，無法放進同一個壓縮檔", file_name(p)));
+            return JobOut::failed(kind, trf!("選取的項目中有多個「{}」，無法放進同一個壓縮檔", file_name(p)));
         }
         let first = &paths[0];
         let stem = if first.is_dir() { first.file_name() } else { first.file_stem() };
@@ -1519,14 +1793,14 @@ mod archive {
         };
         match r {
             Ok(p) if skipped => JobOut {
-                event: OpEvent::Failed { kind, message: "已建立壓縮檔，但連結資料夾的內容沒有包含在內".into() },
+                event: OpEvent::Failed { kind, message: tr!("已建立壓縮檔，但連結資料夾的內容沒有包含在內").into() },
                 steps: vec![Step::Present(p)],
                 leftover: vec![],
             },
             Ok(p) => JobOut::done(kind, vec![p.clone()], vec![Step::Present(p)]),
             Err(m) => {
                 let _ = fs::remove_file(&tmp);
-                JobOut::failed(kind, format!("壓縮失敗：{m}"))
+                JobOut::failed(kind, trf!("壓縮失敗：{}", m))
             }
         }
     }
@@ -1547,7 +1821,7 @@ mod archive {
 
     fn last_line(s: &str) -> String {
         let l = s.lines().map(str::trim).filter(|l| !l.is_empty() && !l.contains("Error exit delayed")).next_back();
-        l.map(|l| l.trim_start_matches("tar.exe: ").to_owned()).unwrap_or_else(|| "未知的錯誤".into())
+        l.map(|l| l.trim_start_matches("tar.exe: ").to_owned()).unwrap_or_else(|| tr!("未知的錯誤").into())
     }
 
     /// 「a.tar.gz」→「a」
@@ -1566,10 +1840,10 @@ mod archive {
     pub(super) fn extract_job(shared: &Arc<Shared>, file: PathBuf) -> JobOut {
         let kind = OpKind::Extract;
         let Some(dir) = file.parent().filter(|_| file.is_file()) else {
-            return JobOut::failed(kind, format!("找不到「{}」", file_name(&file)));
+            return JobOut::failed(kind, trf!("找不到「{}」", file_name(&file)));
         };
         let stem = match archive_stem(&file) {
-            s if s.is_empty() => "解壓縮".into(),
+            s if s.is_empty() => tr!("解壓縮").into(),
             s => s,
         };
         let r = unpack(shared, &file, dir, &stem);
@@ -1582,7 +1856,7 @@ mod archive {
                         match warning {
                             None => JobOut::done(kind, vec![p], steps),
                             Some(w) => JobOut {
-                                event: OpEvent::Failed { kind, message: format!("部分項目無法解壓縮：{w}") },
+                                event: OpEvent::Failed { kind, message: trf!("部分項目無法解壓縮：{}", w) },
                                 steps,
                                 leftover: vec![],
                             },
@@ -1590,11 +1864,11 @@ mod archive {
                     }
                     Err(m) => {
                         let _ = fs::remove_dir_all(&tmp);
-                        JobOut::failed(kind, format!("解壓縮失敗：{m}"))
+                        JobOut::failed(kind, trf!("解壓縮失敗：{}", m))
                     }
                 }
             }
-            Err(m) => JobOut::failed(kind, format!("解壓縮失敗：{m}")),
+            Err(m) => JobOut::failed(kind, trf!("解壓縮失敗：{}", m)),
         }
     }
 
@@ -1602,7 +1876,7 @@ mod archive {
         let kind = OpKind::ExtractItems;
         let tmp = temp_beside(&dest, "zip");
         if let Err(e) = fs::create_dir(&tmp) {
-            return JobOut::failed(kind, format!("無法解壓縮到「{}」：{}", file_name(&dest), io_message(&e)));
+            return JobOut::failed(kind, trf!("無法解壓縮到「{}」：{}", file_name(&dest), io_message(&e)));
         }
         let stop = || shared.closing.load(Ordering::SeqCst);
         let r = super::super::zipfs::extract(&file, &items, &tmp, stop).map(|top| {
@@ -1630,11 +1904,11 @@ mod archive {
                 JobOut::done(kind, made, steps)
             }
             Ok((made, Some(m))) => JobOut {
-                event: OpEvent::Failed { kind, message: format!("部分項目無法解壓縮：{m}") },
+                event: OpEvent::Failed { kind, message: trf!("部分項目無法解壓縮：{}", m) },
                 steps: made.into_iter().map(Step::Present).collect(),
                 leftover: vec![],
             },
-            Err(m) => JobOut::failed(kind, format!("解壓縮失敗：{m}")),
+            Err(m) => JobOut::failed(kind, trf!("解壓縮失敗：{}", m)),
         }
     }
 
@@ -1672,7 +1946,7 @@ mod archive {
             return Ok((tmp, None));
         }
         if out.stderr.to_ascii_lowercase().contains("passphrase") {
-            return fail(&tmp, "壓縮檔受密碼保護".into());
+            return fail(&tmp, tr!("壓縮檔受密碼保護").into());
         }
         let path = file.to_string_lossy().into_owned();
         // tar 讀不出字碼頁以外的檔名，zip 改用 .NET 再試一次；它遇到越界路徑會整個拒絕
@@ -1690,11 +1964,11 @@ mod archive {
             if powershell(shared, GUNZIP, &[path, dest]).is_ok_and(|o| o.ok) {
                 return Ok((tmp, None));
             }
-            return fail(&tmp, "檔案已損毀或不是支援的壓縮格式".into());
+            return fail(&tmp, tr!("檔案已損毀或不是支援的壓縮格式").into());
         }
         let msg = last_line(&out.stderr);
         if is_empty(&tmp) {
-            let msg = if msg.contains("Unrecognized archive") { "檔案已損毀或不是支援的壓縮格式".into() } else { msg };
+            let msg = if msg.contains("Unrecognized archive") { tr!("檔案已損毀或不是支援的壓縮格式").into() } else { msg };
             return fail(&tmp, msg);
         }
         Ok((tmp, Some(msg)))
@@ -1748,6 +2022,32 @@ pub fn open(hwnd: isize, path: &Path) {
     let path = path.to_path_buf();
     // 找不到關聯程式等錯誤由 Shell 自己顯示
     sta_thread(move || _ = shell_execute(hwnd, &path, PCWSTR::null(), 0));
+}
+
+/// 用預設瀏覽器打開；呼叫前要先確認是 http／https。
+pub fn open_url(h: isize, url: &str) {
+    let url: Vec<u16> = url.encode_utf16().chain([0]).collect();
+    sta_thread(move || {
+        let mut info = SHELLEXECUTEINFOW {
+            cbSize: size_of::<SHELLEXECUTEINFOW>() as u32,
+            fMask: SEE_MASK_NOASYNC,
+            hwnd: hwnd(h),
+            lpFile: PCWSTR(url.as_ptr()),
+            nShow: SW_SHOWNORMAL.0,
+            ..Default::default()
+        };
+        let _ = unsafe { ShellExecuteExW(&mut info) };
+    });
+}
+
+/// 啟動程式，不等它結束。參數逐一傳遞，不經過命令列直譯器。
+pub fn launch(program: &str, args: &[String], dir: Option<&Path>) -> Result<(), String> {
+    let mut c = std::process::Command::new(program);
+    c.args(args);
+    if let Some(d) = dir {
+        c.current_dir(d);
+    }
+    c.spawn().map(|_| ()).map_err(|e| trf!("無法執行「{}」：{}", program, io_message(&e)))
 }
 
 pub fn open_with(hwnd: isize, path: &Path) {
@@ -2351,28 +2651,41 @@ fn invoke(cm: &IContextMenu, h: isize, cmd: u32, at: Option<POINT>) -> WinResult
 // ───────────── 拖曳 ─────────────
 
 /// 開始 OLE 拖曳（在 UI 執行緒執行，會阻塞到放開）。回傳 true 表示檔案被移走。
-pub fn drag_out(paths: &[PathBuf], allow_move: bool) -> bool {
-    use windows::Win32::UI::Input::KeyboardAndMouse::{GetActiveWindow, GetAsyncKeyState, VK_LBUTTON, VK_RBUTTON};
+pub fn drag_out(h: isize, paths: &[PathBuf], allow_move: bool) -> Result<bool, String> {
+    use windows::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, ReleaseCapture, VK_ESCAPE, VK_LBUTTON, VK_RBUTTON};
+    let failed = |e: windows::core::Error| trf!("無法拖曳：{}", hr_message(e.code()));
     sta(|| unsafe {
-        let Ok(data) = data_object(paths) else { return false };
+        let data = data_object(paths);
+        #[cfg(debug_assertions)]
+        let data = data.or_else(|_| super::drop::plain_data(paths));
+        let data = data.map_err(failed)?;
         // 按鍵已放開時，OLE 會立刻把檔案丟到游標底下的任何視窗
         if GetAsyncKeyState(VK_LBUTTON.0 as i32) >= 0 && GetAsyncKeyState(VK_RBUTTON.0 as i32) >= 0 {
-            return false;
+            return Ok(false);
         }
-        let win = GetActiveWindow();
+        // winit 按下滑鼠時捕捉了游標，OLE 要自己來
+        let _ = ReleaseCapture();
         let moving = if allow_move { DROPEFFECT_MOVE.0 } else { 0 };
         let allowed = DROPEFFECT(DROPEFFECT_COPY.0 | DROPEFFECT_LINK.0 | moving);
         super::drop::set_own(true);
-        let effect = SHDoDragDrop(None, &data, None, allowed).unwrap_or(DROPEFFECT_NONE);
+        let effect = SHDoDragDrop(None, &data, None, allowed);
+        #[cfg(debug_assertions)]
+        let effect = effect.or_else(|_| super::drop::plain_drag(&data, allowed));
         super::drop::set_own(false);
-        if !win.is_invalid() {
+        let refused = matches!(effect, Ok(DROPEFFECT_NONE)) && GetAsyncKeyState(VK_ESCAPE.0 as i32) >= 0 && super::drop::blocked_by_admin();
+        // 前景可能已經換成別的程式，所以指定我們自己的視窗
+        if let Some(win) = Some(hwnd(h)).filter(|w| !w.is_invalid()) {
             // 放開滑鼠的訊息被 OLE 吃掉了，補一個給 winit，否則 egui 會以為按鍵還按著。
             // 位置固定在左上角，避免被當成放到某個資料夾上
             let _ = PostMessageW(Some(win), WM_MOUSEMOVE, WPARAM(0), LPARAM(0));
             let _ = PostMessageW(Some(win), WM_LBUTTONUP, WPARAM(0), LPARAM(0));
         }
         // 只回報、不自行刪除來源：Shell 目標會自己搬走，其他程式回報「移動」時未必真的保存了檔案
-        effect == DROPEFFECT_MOVE || paths.iter().any(|p| !exists(p))
+        let moved = effect.map_err(failed)? == DROPEFFECT_MOVE || paths.iter().any(|p| !exists(p));
+        if refused && !moved {
+            return Err(tr!("兩個程式有一個是以系統管理員身分執行，Windows 不允許在它們之間拖放檔案。").into());
+        }
+        Ok(moved)
     })
 }
 
@@ -2572,6 +2885,216 @@ mod tests {
         done(&mut o);
         assert!(exists(&old) && exists(&t.0.join("dst/夾/新.txt")));
         // 若允許復原，會把使用者原有的「舊.txt」一起丟掉
+        assert!(!o.can_undo());
+    }
+
+    /// 插件的動作依序執行，中途失敗就停，做完的部分仍可復原
+    #[test]
+    fn plans_run_in_order_and_stop() {
+        use crate::script::Step as P;
+        let t = Tmp::new("plan");
+        let mut o = quiet_ops();
+        let f = |n: &str| t.0.join(n);
+        fs::write(f("b"), "2").unwrap();
+        let inner = f("new").join("c");
+        let told = Arc::new(Mutex::new(None));
+        let tell = |t: &Arc<Mutex<Option<bool>>>| {
+            let t = t.clone();
+            move |ok| *t.lock().unwrap() = Some(ok)
+        };
+        let plan = vec![
+            P::NewFolder(f("new")),
+            P::WriteText(inner.clone(), "3".into()),
+            P::WriteBytes(f("d"), Arc::new(b"4".to_vec())),
+            P::WriteBytes(f("b"), Arc::new(b"x".to_vec())),
+            P::NewFolder(f("never")),
+        ];
+        o.run_plan(plan, Bounds::of(std::slice::from_ref(&t.0)), tell(&told));
+        failed(&mut o);
+        assert_eq!(told.lock().unwrap().take(), Some(false));
+        assert_eq!((read(&inner), read(&f("d")), read(&f("b"))), ("3".into(), "4".into(), "2".into()));
+        assert!(!f("never").exists());
+        assert!(o.can_undo());
+        o.run_plan(vec![P::NewFolder(f("ok"))], Bounds::of(std::slice::from_ref(&t.0)), tell(&told));
+        done(&mut o);
+        assert_eq!(told.lock().unwrap().take(), Some(true));
+    }
+
+    #[test]
+    fn plans_cannot_leave_through_a_link() {
+        use crate::script::Step as P;
+        let (t, out) = (Tmp::new("plan_link"), Tmp::new("plan_outside"));
+        let f = |n: &str| t.0.join(n);
+        fs::create_dir(f("dir")).unwrap();
+        fs::write(out.0.join("secret"), "1").unwrap();
+        if std::os::windows::fs::symlink_dir(&out.0, f("dir").join("j")).is_err() {
+            return; // 沒有建立連結的權限
+        }
+        let guard = Bounds::of(std::slice::from_ref(&t.0));
+        // 正常情況下 dir2 還不存在，所以排計畫時看不出它會通到外面
+        fs::rename(f("dir"), f("dir2")).unwrap();
+        for s in [
+            P::CopyTo(f("dir2").join("j").join("secret"), t.0.clone()),
+            P::WriteText(f("dir2").join("j").join("new"), "x".into()),
+            P::Rename(f("dir2").join("j").join("secret"), "x".into()),
+            P::Recycle(f("dir2").join("j").join("secret")),
+        ] {
+            let mut o = quiet_ops();
+            o.run_plan(vec![s], guard.clone(), |ok| assert!(!ok));
+            failed(&mut o);
+        }
+        assert_eq!((fs::read_dir(&out.0).unwrap().count(), f("secret").exists()), (1, false));
+    }
+
+    /// 放不回去的項目，它的資料夾也不能先改回舊名稱，不然之後就找不到路
+    #[test]
+    fn folders_wait_for_what_is_stuck_inside() {
+        let t = Tmp::new("undo_parent");
+        let (d, e) = (t.0.join("D"), t.dir("E"));
+        let (x, moved) = (t.file("E/x", "別人的"), t.file("F/x", "我的"));
+        let rec = vec![Step::Moved { from: d.clone(), to: e.clone() }, Step::Moved { from: x, to: moved.clone() }];
+        let out = sta(|| invert_job(Env { hwnd: 0, quiet: true }, OpKind::Undo, rec));
+        assert!(e.is_dir() && !exists(&d) && exists(&moved));
+        assert!(out.steps.is_empty() && matches!(&out.leftover[..], [Step::Moved { from, .. }, _] if *from == d));
+    }
+
+    /// 有一步退不回去時，再按一次就略過，更早的才輪得到
+    #[test]
+    fn stuck_undo_can_be_skipped() {
+        let t = Tmp::new("undo_stuck");
+        let (a, inside) = (t.file("a", "別人的"), t.file("d/a", "我的"));
+        let empty = t.dir("early");
+        let mut o = quiet_ops();
+        o.undo = vec![vec![Step::Folder(empty.clone())], vec![Step::Moved { from: a, to: inside.clone() }]];
+        // 連按兩下時，第二下不算同意略過
+        o.undo();
+        o.undo();
+        failed(&mut o);
+        assert_eq!(o.undo.len(), 2);
+        o.undo();
+        failed(&mut o);
+        assert_eq!((o.undo.len(), read(&inside)), (1, "我的".into()));
+        o.undo();
+        done(&mut o);
+        assert!(!exists(&empty) && !o.can_undo());
+    }
+
+    /// 搬進新資料夾的檔案放不回去時，不能連同資料夾一起丟掉
+    #[test]
+    fn undo_keeps_what_cannot_go_back() {
+        let t = Tmp::new("undo_kept");
+        let env = Env { hwnd: 0, quiet: true };
+        let (d, a) = (t.dir("d"), t.file("a", "別人的"));
+        let inside = t.file("d/a", "我的");
+        let rec = || vec![Step::Folder(d.clone()), Step::Moved { from: a.clone(), to: inside.clone() }];
+        let out = sta(|| invert_job(env, OpKind::Undo, rec()));
+        assert!(matches!(&out.event, OpEvent::Failed { message, .. } if message.contains("原位置已有")));
+        assert_eq!((read(&a), read(&inside)), ("別人的".into(), "我的".into()));
+        // 全部留著，空出位置後能再試
+        assert!(out.steps.is_empty());
+        assert!(matches!(&out.leftover[..], [Step::Folder(_), Step::Moved { .. }]), "{}", out.leftover.len());
+        // 後來放進去的東西也不能跟著不見
+        let out = sta(|| invert_job(env, OpKind::Undo, vec![Step::Folder(d.clone())]));
+        assert!(matches!(out.event, OpEvent::Failed { .. }) && exists(&inside));
+        // 空的就移除，重做會再建立
+        fs::remove_file(&inside).unwrap();
+        let out = sta(|| invert_job(env, OpKind::Undo, vec![Step::Folder(d.clone())]));
+        assert!(matches!(out.event, OpEvent::Done { .. }) && !exists(&d));
+        let out = sta(|| invert_job(env, OpKind::Redo, out.steps));
+        assert!(matches!((&out.event, &out.steps[..]), (OpEvent::Done { .. }, [Step::Folder(_)])) && d.is_dir());
+    }
+
+    #[test]
+    fn batches_stop_where_a_link_could_appear() {
+        use crate::script::Step as P;
+        let t = Tmp::new("plan_batch");
+        let f = |n: &str| t.0.join(n);
+        for n in ["a", "b"] {
+            fs::write(f(n), "").unwrap();
+        }
+        for n in ["dir", "dir2"] {
+            fs::create_dir(f(n)).unwrap();
+            fs::write(f(n).join("x"), "").unwrap();
+        }
+        let sizes = |v: Vec<P>| {
+            let mut it = v.into_iter().peekable();
+            std::iter::from_fn(|| Some(next_batch(&mut it).len()).filter(|n| *n > 0)).collect::<Vec<_>>()
+        };
+        let ren = |p: PathBuf, n: &str| P::Rename(p, n.into());
+        assert_eq!(sizes(vec![ren(f("a"), "b"), ren(f("b"), "a")]), [2]);
+        assert_eq!(sizes(vec![ren(f("a"), "c"), P::Recycle(f("b"))]), [1, 1]);
+        // 還不存在的，和換成別的資料夾的
+        assert_eq!(sizes(vec![ren(f("dir"), "dir3"), ren(f("dir3").join("x"), "y")]), [1, 1]);
+        assert_eq!(sizes(vec![ren(f("dir2"), "dir3"), ren(f("dir"), "dir2"), ren(f("DIR2").join("x"), "y")]), [2, 1]);
+        // 同一個資料夾的其他寫法
+        for other in ["dir2.", "dir2 ", "dir2. .", "DIR2~1", r".\dir2"] {
+            let p = f(other).join("x");
+            assert_eq!(sizes(vec![ren(f("dir2"), "dir3"), ren(f("dir"), "dir2"), ren(p.clone(), "y")]), [2, 1], "{other}");
+            assert_eq!(sizes(vec![P::MoveTo(f("dir"), f("new")), P::MoveTo(p, f("new"))]), [1, 1], "{other}");
+        }
+        // 目的地會和共同的上層合併
+        let v = ["x", "x"].map(|n| P::CopyTo(f("dir").join(n), f("a")));
+        assert_eq!(sizes(v.to_vec()), [2]);
+        fs::create_dir(f("dir").join("dir")).unwrap();
+        let v = ["dir", "x"].map(|n| P::CopyTo(f("dir").join(n), t.0.clone()));
+        assert_eq!(sizes(v.to_vec()), [1, 1]);
+        assert_eq!(sizes(vec![ren(f("a"), "q~1"), ren(f("b"), "c")]), [1, 1]);
+    }
+
+    /// 舊檔進不了資源回收筒時，不能動到它，也不能留下暫存檔
+    #[test]
+    fn replace_needs_the_recycle_bin() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let t = Tmp::new("replace_fail");
+        let (p, other) = (t.0.join("a"), t.0.join("none"));
+        fs::write(&p, "舊").unwrap();
+        // 不允許別人刪除
+        let hold = fs::OpenOptions::new().read(true).share_mode(1).open(&p).unwrap();
+        let env = Env { hwnd: 0, quiet: true };
+        for items in [vec![(p.clone(), Arc::new(b"new".to_vec()))], vec![(p.clone(), Arc::default()), (other, Arc::default())]] {
+            let out = sta(|| replace_job(env, items));
+            assert!(matches!(out.event, OpEvent::Failed { .. }) && out.steps.is_empty());
+            assert_eq!(fs::read_dir(&t.0).unwrap().count(), 1);
+        }
+        drop(hold);
+        assert_eq!(read(&p), "舊");
+    }
+
+    #[test]
+    #[ignore = "真的操作檔案，Windows 會記進「最近使用」並影響快速存取"]
+    fn replace_and_undo() {
+        let t = Tmp::new("replace");
+        let (a, b) = (t.0.join("a"), t.0.join("b"));
+        fs::write(&a, "1").unwrap();
+        fs::write(&b, "2").unwrap();
+        let env = Env { hwnd: 0, quiet: true };
+        let all = || (read(&a), read(&b), fs::read_dir(&t.0).unwrap().count());
+        let items = [(&a, "x"), (&b, "y"), (&a, "z")].map(|(p, t)| (p.clone(), Arc::new(t.into()))).to_vec();
+        let out = sta(|| replace_job(env, items));
+        assert_eq!(all(), ("z".into(), "y".into(), 2));
+        let back = sta(|| invert_job(env, OpKind::Undo, out.steps));
+        assert_eq!(all(), ("1".into(), "2".into(), 2));
+        assert!(matches!(back.event, OpEvent::Done { .. }));
+        sta(|| invert_job(env, OpKind::Redo, back.steps));
+        assert_eq!(all(), ("z".into(), "y".into(), 2));
+    }
+
+    #[test]
+    #[ignore = "真的操作檔案，Windows 會記進「最近使用」並影響快速存取"]
+    fn plan_is_one_undo_step() {
+        use crate::script::Step as P;
+        let t = Tmp::new("plan_undo");
+        let mut o = quiet_ops();
+        let f = |n: &str| t.0.join(n);
+        fs::write(f("a"), "1").unwrap();
+        fs::write(f("b"), "2").unwrap();
+        let plan = vec![P::NewFolder(f("d")), P::Rename(f("a"), "b".into()), P::Rename(f("b"), "a".into()), P::MoveTo(f("a"), f("d"))];
+        o.run_plan(plan, Bounds::of(std::slice::from_ref(&t.0)), |_| {});
+        done(&mut o);
+        assert_eq!((read(&f("d").join("a")), read(&f("b"))), ("2".into(), "1".into()));
+        o.undo();
+        done(&mut o);
+        assert_eq!((read(&f("a")), read(&f("b")), f("d").exists()), ("1".into(), "2".into(), false));
         assert!(!o.can_undo());
     }
 
@@ -2893,7 +3416,9 @@ mod tests {
         let t = Tmp::new("shell");
         let (a, b) = (t.file("甲.txt", "1"), t.file("子/乙.txt", "2"));
         sta(|| {
-            data_object(&[a.clone(), b.clone()]).unwrap();
+            // 別的程式多半只看 CF_HDROP；不同資料夾的項目也要有
+            let data = data_object(&[a.clone(), b.clone()]).unwrap();
+            assert_eq!(super::super::drop::files(&data), [a.clone(), b.clone()]);
             assert!(data_object(&[t.0.join("沒有")]).is_err());
             let has = |items: &[PathBuf], v: &str| {
                 let (cm, menu) = shell_menu(0, Some(&t.0), items).unwrap();
