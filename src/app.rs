@@ -2035,7 +2035,7 @@ impl eframe::App for App {
             ui::details_pane::show(root, &mut self.st, &mut out);
         }
         ui::addons::side(root, &mut self.st, &mut out);
-        CentralPanel::default().frame(Frame::NONE).show(root, |ui| {
+        let files = CentralPanel::default().frame(Frame::NONE).show(root, |ui| {
             if !look.whole {
                 self.st.backdrop.paint(ui, ui.max_rect(), &look);
             }
@@ -2046,11 +2046,12 @@ impl eframe::App for App {
                 Location::ThisPc if !searching => ui::home::show_this_pc(ui, &mut self.st, &mut out),
                 _ => ui::files::show(ui, &mut self.st, &mut out),
             }
+            ui.max_rect()
         });
         if let Some(e) = edge {
             ui::sidebar::draw_edge(root, e);
         }
-        ui::addons::windows(&ctx, &mut self.st, &mut out);
+        ui::addons::windows(&ctx, files.inner, &mut self.st, &mut out);
         if self.st.preview.is_some() {
             ui::preview::show(&ctx, &mut self.st, &mut out);
         }
