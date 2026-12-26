@@ -91,7 +91,9 @@ pub fn resize(img: &ColorImage, w: u32, h: u32) -> Option<ColorImage> {
 /// 範圍要整個在圖片裡面。
 pub fn crop(img: &ColorImage, x: usize, y: usize, w: usize, h: usize) -> ColorImage {
     let row = img.resolution()[0];
-    let px = (y..y + h).flat_map(|j| img.pixels()[j * row + x..j * row + x + w].iter().copied()).collect();
+    // 先要好剛好的大小，邊放邊加大會多佔一倍
+    let mut px = Vec::with_capacity(w * h);
+    (y..y + h).for_each(|j| px.extend_from_slice(&img.pixels()[j * row + x..j * row + x + w]));
     ColorImage::new([w, h], px)
 }
 

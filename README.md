@@ -4,6 +4,18 @@
 
 預設的樣子接近 Windows 11。介面用 egui 繪製，檔案操作、圖示與縮圖使用 Windows Shell。
 
+## 安裝
+
+到 [下載頁](https://github.com/weiwei54321/rust-explorer/releases/) 下載 `RustExplorer-版本-setup.exe` 執行。需要 64 位元的 Windows 10 或更新版本。
+
+- 只裝給目前的使用者，不需要系統管理員權限，預設位置是 `%LOCALAPPDATA%\Programs\RustExplorer`
+- 安裝檔沒有數位簽章，Windows 可能會先顯示警告
+- 升級時直接執行新的安裝檔，會裝在原本的位置，設定和插件都會保留。程式要先關閉
+- 解除安裝在 Windows「設定 → 應用程式」。會先關掉登入時自動啟動，並把資料夾改回由 Windows 檔案總管開啟；沒有成功時不會移除程式。設定和插件預設保留，可以勾選一併刪除
+- 自動化安裝可以加 `/S`（不顯示畫面）和 `/D=資料夾`（要放在最後，不加引號）。結束代碼 0 是完成，其他是沒有完成
+
+不想安裝時，也可以只下載 `explorer.exe`，放在任何可以寫入的資料夾直接執行。
+
 ## 執行
 
 需要 Windows 和 Rust 1.95 以上。
@@ -131,6 +143,42 @@ GitHub 有提供 SHA-256 時一定會核對；沒有提供時不會自動更新�
 
 更新換檔的瞬間如果斷電，資料夾裡可能找不到 `explorer.exe`，只剩 `explorer.old-0.exe`（數字可能不同）。直接執行它，`explorer.exe` 就會放回原位；資料夾不能寫入時，請自己把它改名成 `explorer.exe`。
 
+## 取代 Windows 檔案總管
+
+在設定「進階」頁按「取代檔案總管」的「取代…」，確認後會在背景完成，不需要系統管理員權限，只影響目前的使用者。
+
+| 會用這個程式 | 仍由 Windows 負責 |
+|---|---|
+| 開啟資料夾和磁碟機，包括桌面上的資料夾 | 桌面、工作列、開始功能表 |
+| Win+E | 控制台、資源回收筒、手機等特殊位置 |
+| | 其他程式直接呼叫 `explorer.exe`，或要它選取某個檔案時（例如「在資料夾中顯示」） |
+
+- 先把程式放到固定的位置再取代。搬移、改名或刪除之前要先還原，不然資料夾會打不開；自動更新不受影響，因為檔案位置不變
+- 如果已經搬走了，直接執行一次新位置的程式，它會問你要改用現在這個，還是還原
+- 還原：在同一個地方按「還原」，或執行 `explorer.exe --restore-explorer`（要用這個程式的完整路徑；不顯示視窗，結束代碼 0 表示完成，並會一併關閉下面的自動啟動）。取代前的原值會放回去，之後被其他程式改過的不會動
+- 「還原全部設定」不會動到這一項和自動啟動
+
+程式已經刪除時，在命令提示字元執行下面的指令就能恢復 Windows 的預設（取代前如果設定過別的檔案管理程式，要到那個程式裡重新設定）：
+
+```bat
+reg delete "HKCU\Software\Classes\Directory\shell\open" /f
+reg delete "HKCU\Software\Classes\Directory\shell" /ve /f
+reg delete "HKCU\Software\Classes\Drive\shell\open" /f
+reg delete "HKCU\Software\Classes\Drive\shell" /ve /f
+reg delete "HKCU\Software\Classes\CLSID\{52205fd8-5dfb-447d-801a-d0b52f2e83e1}" /f
+reg delete "HKCU\Software\RustExplorer" /v ExplorerBackup /f
+```
+
+## 登入時自動啟動
+
+設定「進階」頁的「登入 Windows 時自動啟動」預設關閉，只影響目前的使用者。登入後視窗會最小化在工作列，不會搶走焦點；已經有視窗開著時不會再多開一個。它就是一般的視窗，關掉就結束，不會留在背景。
+
+開關顯示的是 Windows 實際的設定，所以在工作管理員的「啟動應用程式」停用後，這裡也會顯示為關閉。搬移程式後，直接執行一次新位置的程式，它會問你要不要修正。程式已經刪除時，可以這樣移除：
+
+```bat
+reg delete "HKCU\Software\Microsoft\Windows\CurrentVersion\Run" /v RustExplorer /f
+```
+
 ## 快速鍵
 
 | 按鍵 | 功能 |
@@ -193,7 +241,9 @@ GitHub 有提供 SHA-256 時一定會核對；沒有提供時不會自動更新�
   - `video.rs`、`dialog.rs`、`fonts.rs`：背景影片、系統的檔案對話框、已安裝的字型與預覽
   - `http.rs`、`image_edit.rs`：自訂插件的連網與圖片處理
   - `update.rs`：檢查、下載、核對與更換新版
-- `src/ui/`：介面，只讀狀態並送出 `Action`；`preview.rs` 是快速預覽，`tools.rs` 是其他內建插件的視窗，`addons.rs` 是自訂插件的檢查與確認視窗、面板和輸入框，`settings.rs` 是設定，`update.rs` 是更新，`backdrop.rs` 是背景
+  - `takeover.rs`、`startup.rs`：取代與還原 Windows 檔案總管、解讀 Windows 傳來的路徑、登入時自動啟動
+- `src/ui/`：介面，只讀狀態並送出 `Action`；`preview.rs` 是快速預覽，`tools.rs` 是其他內建插件的視窗，`addons.rs` 是自訂插件的檢查與確認視窗、面板和輸入框，`settings.rs` 是設定，`update.rs` 是更新，`takeover.rs` 是取代檔案總管與自動啟動，`backdrop.rs` 是背景
+- `installer/`：安裝檔的腳本（NSIS）與五種語言的文字
 - `src/dev.rs`：debug 版的自動化截圖工具（`--script`，用法見檔案開頭）
 
 ## 發佈新版
@@ -205,6 +255,23 @@ GitHub 有提供 SHA-256 時一定會核對；沒有提供時不會自動更新�
 - 附件不超過 200 MB。優先用名為 `explorer.exe` 的檔案；沒有的話，要剛好只有一個 `.exe`，或剛好只有一個 `.zip`，裡面有一個 `explorer.exe`
 
 檔名含 `setup`、`install`、`arm`、`x86`（`x86_64` 除外）、`i686`、`win32`、`source`、`src`、`debug` 的附件不算。
+
+每次發佈請同時附上 `explorer.exe` 和安裝檔。只放安裝檔的話，已經安裝的人收不到自動更新。
+
+### 安裝檔
+
+需要 [NSIS](https://nsis.sourceforge.io/) 3.09 以上（`makensis`），在專案資料夾執行：
+
+```powershell
+cargo build --release
+makensis installer\RustExplorer.nsi
+```
+
+完成後是 `target\RustExplorer-版本-setup.exe`。版本從 `Cargo.toml` 讀取，和 `explorer.exe` 的版本不同時會停下。
+
+程式或輸出不在預設位置時，把 `-DEXE=路徑`、`-DOUT=路徑` 放在 `.nsi` 前面，Linux 上也能用。
+
+增加要安裝的檔案時，安裝、同名檢查、解除安裝三個地方都要加。
 
 ## 測試
 

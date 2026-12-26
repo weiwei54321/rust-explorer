@@ -67,6 +67,10 @@ const H: f32 = 32.0;
 const PICK_W: f32 = 200.0;
 
 impl View {
+    pub fn advanced() -> Self {
+        View { page: Page::More, ..Default::default() }
+    }
+
     pub fn show(&mut self, ctx: &Context, st: &mut AppState, out: &mut Vec<Action>) {
         let screen = ctx.content_rect().size();
         // 視窗很小或放得很大時，四周就不留空
@@ -103,6 +107,7 @@ impl View {
                     Page::Language => language(ui, &mut st.settings),
                     Page::More => {
                         super::update::section(ui, &mut st.settings, &st.update, out);
+                        super::takeover::section(ui, &mut st.takeover, out);
                         head(ui, tr!("主題與資料"));
                         self.more(ui, &mut st.settings, out);
                     }
@@ -249,7 +254,7 @@ impl View {
         });
         let (yes, no) = (tr!("確定還原"), tr!("取消"));
         let w = if self.sure { text_width(ui, yes) + text_width(ui, no) + 56.0 + 8.0 } else { text_width(ui, label) + 28.0 };
-        line(ui, tr!("還原全部設定"), tr!("插件的開關、視窗位置和開著的分頁不受影響"), w, |ui| {
+        line(ui, tr!("還原全部設定"), tr!("插件的開關、視窗位置、開著的分頁、「取代檔案總管」和自動啟動不受影響"), w, |ui| {
             if !self.sure {
                 self.sure = button(ui, label, false, true);
                 return;
@@ -819,7 +824,7 @@ fn card(ui: &mut Ui, title: &str, about: &str, w: f32, sense: Sense, control: im
     resp
 }
 
-fn toggle(ui: &mut Ui, title: &str, about: &str, on: &mut bool) {
+pub(super) fn toggle(ui: &mut Ui, title: &str, about: &str, on: &mut bool) {
     let now = *on;
     // 開關很小，放不下的情況不會發生，所以整列都可以按
     let resp = card(ui, title, about, 40.0, Sense::click(), |ui, at| {

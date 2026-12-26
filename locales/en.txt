@@ -1,9 +1,11 @@
 插件沒有說明它會自動執行，已經擋下	The plugin didn't declare that it runs automatically, so it was blocked
 插件的內容剛才改變了，請再執行一次	The plugin's contents just changed. Run it again
 插件執行時發生未預期的錯誤	Something unexpected went wrong while running the plugin
+記憶體不足，無法執行插件。請先關閉一些程式	Not enough memory to run the plugin. Close some programs first
 「{}」還在執行。	“{}” is still running.
 這個插件不能用在這裡。請到一般資料夾，或先選取檔案。	This plugin can't be used here. Go to a regular folder or select files first.
 上次執行它的時候，程式意外結束了	The app closed unexpectedly the last time this plugin ran
+它執行太久，而且停不下來	it ran too long and could not be stopped
 「{}」已經自動關閉：{}	“{}” was turned off automatically: {}
 自動執行連續失敗 {} 次。{}	Automatic runs failed {} times in a row. {}
 短時間內自動更動檔案太多次，可能是自己觸發了自己	It changed files automatically too many times in a short period. It may be triggering itself
@@ -79,6 +81,7 @@
 原本裝著的插件剛剛又改過了，沒有取代它。請再新增一次。	The installed plugin was just changed again, so it wasn't replaced. Add it again.
 存不進設定資料夾，剛才的更動在關閉程式後會消失。	Can't save to the settings folder. Your latest changes will be lost when you close the app.
 {}: 檔案沒有全部處理完成，所以接下來的動作都沒有執行。	{}: Not all files were processed, so none of the actions after that were run.
+Windows 找不到「{}」。請檢查拼字，然後再試一次。	Windows can't find “{}”. Check the spelling and try again.
 已套用主題	Theme applied
 這不是主題檔。	This isn't a theme file.
 已匯出主題	Theme exported
@@ -87,7 +90,6 @@
 已解壓縮到「{}」	Extracted to “{}”
 「{}」是系統或釘選的資料夾，無法在這裡刪除或搬移。	“{}” is a system or pinned folder and can't be deleted or moved from here.
 ZIP 裡的項目是唯讀的，請先解壓縮再操作。	Items in a ZIP are read-only. Extract them first.
-Windows 找不到「{}」。請檢查拼字，然後再試一次。	Windows can't find “{}”. Check the spelling and try again.
 無法存取剪貼簿	Can't access the clipboard
 已複製路徑	Path copied
 已把 {} 個項目加入暫存籃	Added to the shelf: {}
@@ -240,6 +242,17 @@ RAM 磁碟	RAM Disk
 電腦	Computer
 檔案共用	File share
 其他 {} 個項目	Other items: {}
+程式的路徑太長，Windows 無法自動啟動它。請先放到路徑較短的資料夾	The program's path is too long for Windows to start it automatically. Move it to a folder with a shorter path first
+無法修改登錄：{}	Couldn't change the registry: {}
+程式的路徑含有無法使用的字元，請先放到別的資料夾	The program's path contains characters that can't be used. Move it to another folder first.
+找不到程式檔「{}」	Can't find the program file "{}"
+{}\n已經改的部分沒有全部退回，請到設定的「進階」按「還原」。	{}\nSome of the changes couldn't be undone. Go to Settings > Advanced and press "Restore".
+已取代 Windows 檔案總管	Replaced Windows File Explorer
+已還原成 Windows 檔案總管	Restored Windows File Explorer
+已還原。有 {} 項之後被其他程式改過，所以沒有動	Restored. {} settings were changed by another program since then, so they were left alone.
+程式現在在暫存資料夾（可能是直接從壓縮檔裡執行的），隨時會被清掉。請先解壓縮並放到固定的位置，再從那裡執行。	The program is in a temporary folder (it may have been run straight from a compressed file) and could be removed at any time. Extract it to a permanent location first, then run it from there.
+程式現在在「下載」資料夾，整理檔案時很容易一起刪掉。建議先移到固定的位置，再從那裡執行。	The program is in Downloads, where it's easy to delete by accident when tidying up. We recommend moving it to a permanent location first and running it from there.
+程式現在在卸除式磁碟或網路位置，沒有連接時就打不開資料夾。建議先放到這台電腦的磁碟。	The program is on a removable drive or network location, so folders won't open when it isn't connected. We recommend putting it on this PC's own drive first.
 關閉##更新	Off
 有新版時通知	Notify me
 自動更新	Update automatically
@@ -348,7 +361,6 @@ Ctrl+Shift+P，打幾個字就能執行指令	Type to run commands (Ctrl+Shift+P
 計算 MD5、SHA-1、SHA-256 並比對	MD5, SHA-1, SHA-256 with compare
 啟動時開啟上次關閉時的所有分頁	Open all tabs from last time at startup
 「{}」已經改變或不在允許的範圍裡，沒有動它	“{}” has changed or is outside the allowed area, so it was left alone
-同時處理的圖片和檔案太大，已經停止	The pictures and files being processed at once are too large, so it was stopped
 插件不能暫停	Plugins can't pause
 執行太久，已經停止	Stopped: it ran for too long
 插件沒有說明它需要「{}」，已經擋下	Blocked: the plugin didn't declare that it needs “{}”
@@ -360,6 +372,7 @@ Ctrl+Shift+P，打幾個字就能執行指令	Type to run commands (Ctrl+Shift+P
 要做的事太多，已經停止	Stopped: there are too many things to do
 「{}」已經存在，這個動作不會覆蓋檔案（要取代得用 overwrite 權限的功能）	“{}” already exists. This action doesn't overwrite files (replacing one takes a function that needs the overwrite permission)
 「{}」不是現有的檔案，不能取代	“{}” isn't an existing file, so it can't be replaced
+同時處理的圖片和檔案太大，已經停止	The pictures and files being processed at once are too large, so it was stopped
 內容太大，插件一次最多處理 64 MB	The content is too large. A plugin can handle up to 64 MB at once
 圖片尺寸太大	The picture's dimensions are too large
 看不懂這個圖片格式	Can't recognize this picture format
@@ -374,6 +387,7 @@ Ctrl+Shift+P，打幾個字就能執行指令	Type to run commands (Ctrl+Shift+P
 「{}」太大，插件最多只能讀 2 MB 的文字	“{}” is too big. Plugins can read up to 2 MB of text
 只能開啟一般的 http 或 https 網址：{}	Only regular http or https addresses can be opened: {}
 沒有指定要執行的程式	No program was given to run
+程式參數太長	The program arguments are too long
 程式參數裡有無效的字元	The program arguments contain an invalid character
 內容太大，不能當成文字	The content is too large to use as text
 只能轉 90 度的倍數	Can only rotate by multiples of 90 degrees
@@ -381,6 +395,7 @@ Ctrl+Shift+P，打幾個字就能執行指令	Type to run commands (Ctrl+Shift+P
 無法處理這張圖片	Can't process this picture
 裁切的範圍超出圖片	The crop area goes outside the picture
 連線次數太多，已經停止	Too many connections, so it was stopped
+連網的標頭太長	The request headers are too long
 自動執行時不能跳出輸入框	Can't show an input box while running automatically
 問太多次了，已經停止	It asked too many times, so it was stopped
 不能把外觀的「{}」設成「{}」	Can't set the appearance option “{}” to “{}”
@@ -706,7 +721,7 @@ Ctrl+Shift+P，打幾個字就能執行指令	Type to run commands (Ctrl+Shift+P
 配色、個別顏色和背景改回預設	Colors and background go back to the defaults
 確定還原	Confirm reset
 還原全部設定	Reset all settings
-插件的開關、視窗位置和開著的分頁不受影響	Plugin switches, window position and open tabs are kept
+插件的開關、視窗位置、開著的分頁、「取代檔案總管」和自動啟動不受影響	Plugin switches, window position, open tabs, "Replace File Explorer" and automatic startup are kept
 原本的配色	Original colors
 自訂顏色	Custom color
 預設	Default
@@ -763,6 +778,41 @@ Ctrl+Shift+P，打幾個字就能執行指令	Type to run commands (Ctrl+Shift+P
 檔案類型的說明和右鍵選單的「顯示更多選項」由 Windows 提供，仍會是系統的語言。	File type descriptions and the “Show more options” menu come from Windows, so they stay in the system language.
 摺疊	Collapse
 展開	Expand
+Windows 整合	Windows integration
+在其他地方開啟資料夾、磁碟機或按 Win+E 時，改用這個程式	Use this program when folders and drives are opened elsewhere, or when you press Win+E
+已取代：開啟資料夾、磁碟機和按 Win+E 都會用這個程式	Replaced: folders, drives and Win+E all open this program
+只有一部分還是用這個程式開啟，其他的已經被改過	Only some of these still open this program; the rest have been changed
+目前是用另一個位置的程式開啟：{}	Currently opened by a copy of the program in another location: {}
+取代…	Replace…
+重新取代…	Replace again…
+改用這個程式…	Use this program…
+還原##檔案總管	Restore
+處理中…	Working…
+取代檔案總管	Replace File Explorer
+登入後最小化在工作列，不會跳到前面	Starts minimized on the taskbar and doesn't come to the front
+已在工作管理員停用；打開這裡就會恢復	Disabled in Task Manager; turn this on to enable it again
+目前啟動的是另一個位置的程式：{}；打開後改用這個程式	A copy in another location starts now: {}. Turn this on to use this program instead
+登入 Windows 時自動啟動	Start when you sign in to Windows
+資料夾打不開了	Folders can't be opened
+自動啟動失效了	Automatic startup no longer works
+取代 Windows 檔案總管？	Replace Windows File Explorer?
+你之前用這個程式取代了 Windows 檔案總管，但是「{}」已經不在了，可能被搬走、改名或刪除，所以現在從其他地方開啟資料夾會失敗。	You replaced Windows File Explorer with this program, but "{}" is gone. It may have been moved, renamed or deleted, so opening folders from other places now fails.
+可以改用現在執行的這個，或還原成 Windows 檔案總管。	You can use the copy that's running now, or restore Windows File Explorer.
+登入 Windows 時要啟動的「{}」已經不在了，可能被搬走、改名或刪除。	"{}", which should start when you sign in to Windows, is gone. It may have been moved, renamed or deleted.
+可以改用現在執行的這個，或關閉自動啟動。	You can use the copy that's running now, or turn off automatic startup.
+會改變	What changes
+開啟資料夾和磁碟機，包括桌面上的資料夾，會用這個程式	Folders and drives, including folders on the desktop, open in this program
+按 Win+E 會開啟這個程式	Win+E opens this program
+不會改變	What stays the same
+桌面、工作列和開始功能表仍由 Windows 負責，工作列上的檔案總管圖示可能還是開原本的	Windows still runs the desktop, taskbar and Start menu, and the File Explorer icon on the taskbar may still open the original
+控制台、資源回收筒、手機等特殊位置，以及程式直接呼叫檔案總管時，仍由 Windows 開啟	Special places such as Control Panel, Recycle Bin and phones, and programs that call File Explorer directly, still use Windows
+只影響目前的使用者，不需要系統管理員權限	Only the current user is affected; administrator rights aren't needed
+還原的方法	How to undo it
+到設定的「進階」頁按「還原」，會放回原本的設定	Press "Restore" in Settings > Advanced to put the original settings back
+搬移、改名或刪除程式之前要先還原，不然資料夾會打不開	Do this before you move, rename or delete the program, or folders won't open
+程式的位置，之後請不要移動：	Program location (please don't move it afterwards):
+改用現在這個	Use this one
+關閉自動啟動	Turn off automatic startup
 請先開啟或選取一個資料夾。	Open or select a folder first.
 網路位置和壓縮檔裡面不支援這項功能。	This doesn't work in network locations or inside archives.
 請先開啟要尋找的資料夾。	Open the folder you want to search first.

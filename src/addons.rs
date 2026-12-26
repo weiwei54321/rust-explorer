@@ -881,6 +881,12 @@ impl Drop for Marker {
     }
 }
 
+#[cfg(test)]
+pub fn marked(id: &str) -> bool {
+    let files = beside("plugins-data").and_then(|d| std::fs::read_dir(d).ok()).into_iter().flatten().flatten();
+    files.into_iter().any(|f| f.file_name().to_string_lossy().starts_with(&format!("{id}.{}-", std::process::id())))
+}
+
 /// 上次執行到一半時程式就當掉的插件。別的視窗正在執行的刪不掉，不會算進來。
 pub fn crashed() -> Vec<String> {
     let files = beside("plugins-data").and_then(|d| std::fs::read_dir(d).ok()).into_iter().flatten().flatten();

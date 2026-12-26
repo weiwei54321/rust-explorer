@@ -24,7 +24,28 @@ mod widget;
 use eframe::egui::{ViewportBuilder, vec2};
 
 fn main() -> eframe::Result {
-    let args: Vec<String> = std::env::args().skip(1).collect();
+    use backend::takeover::{self, Request};
+    let first = backend::startup::first();
+    let request = takeover::request();
+    let quiet = matches!(request, Some(Request::Quiet));
+    // 已經有視窗的話，登入時就不必再開一個
+    if quiet && !first {
+        return Ok(());
+    }
+    let (args, folder) = match request {
+        Some(Request::Restore) => std::process::exit(takeover::restore_now()),
+        Some(Request::Quiet) => (vec![], None),
+        // 後面都是路徑，不可再當成參數
+        Some(Request::Open(p)) => (vec![], Some(p)),
+        // 名稱可能不是正確的 Unicode，args() 遇到會直接結束
+        None => (std::env::args_os().skip(1).map(|a| a.to_string_lossy().into_owned()).collect::<Vec<_>>(), None),
+    };
+    // 目前資料夾是使用者正在看的地方，一直佔著它就不能改名或刪除
+    if folder.is_some()
+        && let Some(d) = std::env::current_exe().ok().as_deref().and_then(|e| e.parent())
+    {
+        let _ = std::env::set_current_dir(d);
+    }
 
     #[cfg(debug_assertions)]
     let dev = dev::DevScript::from_args(&args);
@@ -47,10 +68,14 @@ fn main() -> eframe::Result {
     }
     // 一般啟動時，第一個非選項參數就是要開啟的資料夾
     let restarted = backend::update::wait_for_old(&args);
-    let start = if dev.is_none() { args.into_iter().find(|a| !a.starts_with("--")) } else { None };
-
     // 「新視窗」開的視窗要錯開一點，不然會完全蓋住原本的
-    let cascade = std::env::args().any(|a| a == "--cascade");
+    let cascade = args.iter().any(|a| a == "--cascade");
+    let start = match folder {
+        Some(p) => app::Start::Folder(p),
+        None if quiet => app::Start::Quiet,
+        None if dev.is_some() => app::Start::Usual,
+        None => args.into_iter().find(|a| !a.starts_with("--")).map_or(app::Start::Usual, app::Start::Text),
+    };
 
     let options = eframe::NativeOptions {
         viewport,

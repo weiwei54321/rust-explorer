@@ -13,6 +13,7 @@ use windows::core::{HSTRING, PCWSTR, Result as WinResult, w};
 pub const MAX_BODY: usize = 10 << 20;
 const REDIRECTS: usize = 5;
 
+#[derive(Clone)]
 pub struct Reply {
     pub status: u32,
     pub kind: String,

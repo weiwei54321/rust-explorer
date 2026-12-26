@@ -42,6 +42,7 @@ enum State {
     Hash(Checksum),
     Settings(super::settings::View),
     Update(super::update::View),
+    Takeover(super::takeover::View),
     Addon(super::addons::Review),
     Confirm(super::addons::Confirm),
     Message(super::addons::Message),
@@ -55,6 +56,13 @@ impl OpenTool {
     }
     pub fn settings() -> Self {
         Self::other(State::Settings(Default::default()))
+    }
+    pub fn advanced() -> Self {
+        Self::other(State::Settings(super::settings::View::advanced()))
+    }
+    /// 取代檔案總管的確認視窗；`broken`：改成提示登錄指向的程式不見了
+    pub fn takeover(broken: Option<crate::backend::takeover::Broken>) -> Self {
+        Self::other(State::Takeover(super::takeover::View { broken }))
     }
     pub fn update() -> Self {
         Self::other(State::Update(Default::default()))
@@ -80,7 +88,7 @@ impl OpenTool {
     }
     /// 關係到安全或設定的視窗；這時插件不能改外觀，警告才不會被弄得看不清楚
     pub fn trusted(&self) -> bool {
-        matches!(self.state, State::Settings(_) | State::Update(_) | State::Addon(_) | State::Confirm(_) | State::Ask(_) | State::Gate(_))
+        matches!(self.state, State::Settings(_) | State::Update(_) | State::Takeover(_) | State::Addon(_) | State::Confirm(_) | State::Ask(_) | State::Gate(_))
     }
 
     pub fn new(tool: Tool, ctx: &Context, st: &AppState) -> Self {
@@ -126,6 +134,7 @@ pub fn show(ctx: &Context, st: &mut AppState, out: &mut Vec<Action>) {
         State::Hash(h) => card(ctx, glyph, title, vec2(620.0, 0.0), out, |ui, out| h.show(ui, out)),
         State::Settings(v) => v.show(ctx, st, out),
         State::Update(v) => v.show(ctx, st, out),
+        State::Takeover(v) => v.show(ctx, st, out),
         State::Addon(v) => v.show(ctx, st, out),
         State::Confirm(v) => v.show(ctx, st, out),
         State::Message(v) => v.show(ctx, st, out),

@@ -18,6 +18,7 @@ use crate::backend::places::{self, Places};
 use crate::addon_host::{self, Outcome};
 use crate::addons::{self, Addons};
 use crate::backend::dialog::{self, Pick};
+use crate::backend::takeover::{self, Takeover};
 use crate::backend::update::{self, Updater};
 use crate::backend::{drop, netdrive, window, zipfs};
 use crate::i18n;
@@ -79,6 +80,17 @@ impl AfterPlan {
     }
 }
 
+/// 啟動時要開什麼
+pub enum Start {
+    Usual,
+    /// 登入時自動啟動：最小化在工作列
+    Quiet,
+    /// 使用者打的，可以是名稱或環境變數
+    Text(String),
+    /// Windows 要求開啟的資料夾，照字面處理
+    Folder(std::ffi::OsString),
+}
+
 pub struct App {
     st: AppState,
     watcher: Watcher,
@@ -121,7 +133,7 @@ pub struct App {
 impl App {
     pub fn new(
         cc: &eframe::CreationContext<'_>,
-        start: Option<String>,
+        start: Start,
         cascade: bool,
         // 更新後重新啟動
         restarted: bool,
@@ -161,9 +173,12 @@ impl App {
             if ok {
                 window::place(hwnd, if off_screen { p } else { p.fitted() });
             }
-            if p.maximized && ok && !cascade {
+            if p.maximized && ok && !cascade && !matches!(start, Start::Quiet) {
                 ctx.send_viewport_cmd(ViewportCommand::Maximized(true));
             }
+        }
+        if let Start::Quiet = start {
+            window::start_minimized(hwnd, settings.window.is_some_and(|p| p.maximized));
         }
         let mut ops = Ops::new(ctx);
         ops.set_hwnd(hwnd);
@@ -190,6 +205,7 @@ impl App {
                 addons: Addons::load(),
                 host: Default::default(),
                 backdrop: Default::default(),
+                takeover: Takeover::new(ctx),
                 #[cfg(debug_assertions)]
                 update: Updater::new(ctx, dev.is_some()),
                 #[cfg(not(debug_assertions))]
@@ -223,7 +239,19 @@ impl App {
         if let Some(e) = font_error {
             app.font_failed(ctx, e, None);
         }
-        match start.as_deref().and_then(places::resolve_text) {
+        let found = match &start {
+            Start::Usual | Start::Quiet => None,
+            Start::Text(t) => places::resolve_text(t),
+            Start::Folder(p) => {
+                let l = places::resolve_folder(p);
+                if l.is_none() {
+                    let text = p.to_string_lossy();
+                    app.toast(ctx, trf!("Windows 找不到「{}」。請檢查拼字，然後再試一次。", text), true);
+                }
+                l.or(Some(Location::Home))
+            }
+        };
+        match found {
             Some(loc) => app.open_tab(ctx, loc),
             None => {
                 if !cascade && (restarted || app.st.settings.plugins.on(Plugin::RestoreTabs)) {
@@ -1244,6 +1272,11 @@ impl App {
                 self.toast(ctx, tr!("已複製"), false);
             }
             Action::Update(a) => self.update(ctx, a),
+            Action::Takeover(a) => match a {
+                takeover::Ask::Show => self.show_tool(ui::tools::OpenTool::takeover(None)),
+                takeover::Ask::Run(job) => self.st.takeover.run(job),
+            },
+            Action::OpenAdvanced => self.show_tool(ui::tools::OpenTool::advanced()),
             Action::OpenSettings => self.show_tool(ui::tools::OpenTool::settings()),
             Action::Pick(what) => {
                 let (tx, ctx) = (self.jobs.0.clone(), ctx.clone());
@@ -1959,6 +1992,12 @@ impl eframe::App for App {
 
         self.poll(&ctx);
         self.st.update.poll(self.st.settings.update);
+        match self.st.takeover.poll() {
+            Some(takeover::Event::Broken(b)) if self.st.tool.is_none() => self.show_tool(ui::tools::OpenTool::takeover(Some(b))),
+            Some(takeover::Event::Done(Ok(m))) if !m.is_empty() => self.toast(&ctx, m, false),
+            Some(takeover::Event::Done(Err(m))) => self.toast(&ctx, m, true),
+            _ => {}
+        }
         let plain = self.st.tool.as_ref().is_some_and(|t| t.trusted());
         let look = self.st.host.look(&self.st.settings.look, plain);
         if look != self.look {

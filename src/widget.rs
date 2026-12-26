@@ -188,9 +188,35 @@ pub struct View {
 const MAX_WIDGETS: usize = 400;
 const MAX_ITEMS: usize = 5000;
 
+/// 只收前面幾個字，夠了就停；整個寫完再截短，表格的每一格都可能要很久。
+struct Start {
+    out: String,
+    left: usize,
+    /// 還能看幾個字；全是不能用的字元時才停得下來
+    look: usize,
+}
+impl std::fmt::Write for Start {
+    fn write_str(&mut self, s: &str) -> std::fmt::Result {
+        for c in s.chars() {
+            if self.left == 0 || self.look == 0 {
+                return Err(std::fmt::Error);
+            }
+            self.look -= 1;
+            if (!c.is_control() || c == '\n') && !crate::addons::bidi(c) {
+                self.out.push(c);
+                self.left -= 1;
+            }
+        }
+        Ok(())
+    }
+}
+
 fn text(d: &Dynamic, max: usize) -> String {
-    let s = if d.is_unit() { String::new() } else { crate::script::show(d).unwrap_or_default() };
-    s.chars().filter(|c| (!c.is_control() || *c == '\n') && !crate::addons::bidi(*c)).take(max).collect()
+    let mut s = Start { out: String::new(), left: max, look: max * 8 + 1000 };
+    if !d.is_unit() {
+        let _ = crate::script::plain(&mut s, d, false);
+    }
+    s.out
 }
 
 fn get(m: &Map, k: &str) -> Dynamic {
