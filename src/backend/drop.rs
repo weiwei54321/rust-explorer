@@ -6,7 +6,8 @@
 use std::ffi::c_void;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU8, Ordering};
+use std::time::{Duration, Instant};
 
 use eframe::egui::Context;
 use windows::Win32::Foundation::*;
@@ -37,6 +38,8 @@ static STATE: Mutex<Option<Drag>> = Mutex::new(None);
 static OFFER: AtomicU8 = AtomicU8::new(UNKNOWN);
 /// 正在拖的是從我們視窗出去的檔案：此時畫面停住，沒有面板可以回報
 static OWN: AtomicBool = AtomicBool::new(false);
+/// 主視窗
+static WINDOW: AtomicIsize = AtomicIsize::new(0);
 
 const REFUSE: u8 = 0;
 const COPY: u8 = 1;
@@ -63,12 +66,112 @@ pub fn set_own(on: bool) {
     OWN.store(on, Ordering::Relaxed);
 }
 
+/// 從我們視窗拖檔案時，滑鼠現在的處境。
+#[derive(Clone, Copy)]
+struct Spot {
+    /// 真正的滑鼠鍵還按著
+    held: bool,
+    /// 游標底下看得到的是我們的視窗
+    over_us: bool,
+    /// 使用中的仍是我們的視窗
+    active: bool,
+    /// 視窗佔滿螢幕，而且游標在螢幕邊緣停了一下
+    edge: bool,
+}
+
+/// 是否該改由系統的拖放接手。滑鼠被我們的視窗捕捉，egui 的座標看不出上面疊著別的視窗，
+/// 視窗最大化時座標更是永遠不會離開。
+fn leaves(s: Spot) -> bool {
+    s.held && (!s.over_us || !s.active || s.edge)
+}
+
+/// 從我們視窗拖檔案的期間，每個 frame 呼叫。切換視窗時滑鼠不一定有動，所以會定時重看。
+pub fn leaving(ctx: &Context) -> bool {
+    use windows::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_LBUTTON, VK_RBUTTON};
+    use windows::Win32::UI::WindowsAndMessaging::*;
+    /// 碰到邊緣的時間；經過邊緣去放側邊欄時不該打斷
+    static EDGE: Mutex<Option<Instant>> = Mutex::new(None);
+
+    ctx.request_repaint_after(Duration::from_millis(50));
+    let us = HWND(WINDOW.load(Ordering::Relaxed) as *mut c_void);
+    let mut p = POINT::default();
+    if us.is_invalid() || unsafe { GetCursorPos(&mut p) }.is_err() {
+        return false;
+    }
+    let (spot, edge) = unsafe {
+        let under = GetAncestor(WindowFromPoint(p), GA_ROOT);
+        let front = GetForegroundWindow();
+        let spot = Spot {
+            held: [VK_LBUTTON, VK_RBUTTON].iter().any(|k| GetAsyncKeyState(k.0 as i32) < 0),
+            over_us: under.is_invalid() || under == us,
+            active: front.is_invalid() || process_of(front) == std::process::id(),
+            edge: false,
+        };
+        (spot, at_screen_edge(us, p))
+    };
+    let mut since = lock(&EDGE);
+    *since = edge.then(|| since.unwrap_or_else(Instant::now));
+    let edge = since.is_some_and(|t| t.elapsed() > Duration::from_millis(300));
+    let go = leaves(Spot { edge, ..spot });
+    if go {
+        *since = None;
+    }
+    go
+}
+
+fn at_screen_edge(us: HWND, p: POINT) -> bool {
+    use windows::Win32::Graphics::Gdi::{GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromPoint};
+    use windows::Win32::UI::WindowsAndMessaging::{GetWindowRect, IsZoomed};
+    let mut m = MONITORINFO { cbSize: size_of::<MONITORINFO>() as u32, ..Default::default() };
+    let mut w = RECT::default();
+    unsafe {
+        if !GetMonitorInfoW(MonitorFromPoint(p, MONITOR_DEFAULTTONEAREST), &mut m).as_bool() || GetWindowRect(us, &mut w).is_err() {
+            return false;
+        }
+        let r = m.rcMonitor;
+        let fills = IsZoomed(us).as_bool() || (w.left <= r.left && w.top <= r.top && w.right >= r.right && w.bottom >= r.bottom);
+        fills && (p.x <= r.left || p.y <= r.top || p.x >= r.right - 1 || p.y >= r.bottom - 1)
+    }
+}
+
+fn process_of(w: HWND) -> u32 {
+    let mut pid = 0;
+    unsafe { windows::Win32::UI::WindowsAndMessaging::GetWindowThreadProcessId(w, Some(&mut pid)) };
+    pid
+}
+
+/// 游標底下的程式和我們一個有系統管理員權限、一個沒有。Windows 會擋掉兩者之間的拖放，而且不會說。
+pub fn blocked_by_admin() -> bool {
+    use windows::Win32::Security::{GetTokenInformation, TOKEN_ELEVATION, TOKEN_QUERY, TokenElevation};
+    use windows::Win32::System::Threading::{OpenProcess, OpenProcessToken, PROCESS_QUERY_LIMITED_INFORMATION};
+    use windows::Win32::UI::WindowsAndMessaging::{GetCursorPos, WindowFromPoint};
+    fn admin(pid: u32) -> Result<bool> {
+        unsafe {
+            let p = windows::core::Owned::new(OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid)?);
+            let mut t = HANDLE::default();
+            OpenProcessToken(*p, TOKEN_QUERY, &mut t)?;
+            let t = windows::core::Owned::new(t);
+            let (mut e, mut n) = (TOKEN_ELEVATION::default(), 0);
+            GetTokenInformation(*t, TokenElevation, Some(&mut e as *mut _ as *mut c_void), size_of::<TOKEN_ELEVATION>() as u32, &mut n)?;
+            Ok(e.TokenIsElevated != 0)
+        }
+    }
+    let mut p = POINT::default();
+    if unsafe { GetCursorPos(&mut p) }.is_err() {
+        return false;
+    }
+    let w = unsafe { WindowFromPoint(p) };
+    let Ok(us) = admin(std::process::id()) else { return false };
+    // 對方權限比較高時，連查詢都會被拒絕
+    !w.is_invalid() && admin(process_of(w)).unwrap_or(true) != us
+}
+
 #[cfg(debug_assertions)]
 pub fn simulate(d: Option<Drag>) {
     *lock(&STATE) = d;
 }
 
-fn files(data: &IDataObject) -> Vec<PathBuf> {
+pub fn files(data: &IDataObject) -> Vec<PathBuf> {
     let want = FORMATETC {
         cfFormat: CF_HDROP.0,
         ptd: std::ptr::null_mut(),
@@ -228,11 +331,59 @@ impl IDropTarget_Impl for Target_Impl {
     }
 }
 
+// wine 沒有實作我們用的資料物件與 SHDoDragDrop；開發版改用這兩個，才測得到整個流程
+
+#[cfg(debug_assertions)]
+pub fn plain_data(paths: &[PathBuf]) -> Result<IDataObject> {
+    use windows::Win32::UI::Shell::{IShellFolder, SHBindToParent, SHParseDisplayName};
+    unsafe {
+        let mut items = vec![];
+        for p in paths {
+            let mut id = std::ptr::null_mut();
+            SHParseDisplayName(&windows::core::HSTRING::from(p.as_path()), None, &mut id, 0, None)?;
+            items.push(id as *const _);
+        }
+        let mut last = vec![std::ptr::null_mut(); items.len()];
+        let mut dir: Option<IShellFolder> = None;
+        for (id, l) in items.iter().zip(&mut last) {
+            dir = Some(SHBindToParent(*id, Some(l))?);
+        }
+        let last: Vec<_> = last.into_iter().map(|p| p as *const _).collect();
+        dir.ok_or(E_INVALIDARG)?.GetUIObjectOf(HWND::default(), &last, None)
+    }
+}
+
+#[cfg(debug_assertions)]
+pub fn plain_drag(data: &IDataObject, allowed: DROPEFFECT) -> Result<DROPEFFECT> {
+    use windows::Win32::System::SystemServices::MK_LBUTTON;
+    use windows::core::{BOOL, HRESULT};
+    #[implement(IDropSource)]
+    struct Source;
+    impl IDropSource_Impl for Source_Impl {
+        fn QueryContinueDrag(&self, esc: BOOL, keys: MODIFIERKEYS_FLAGS) -> HRESULT {
+            if esc.as_bool() {
+                DRAGDROP_S_CANCEL
+            } else if keys.0 & (MK_LBUTTON.0 | MK_RBUTTON.0) == 0 {
+                DRAGDROP_S_DROP
+            } else {
+                S_OK
+            }
+        }
+        fn GiveFeedback(&self, _: DROPEFFECT) -> HRESULT {
+            DRAGDROP_S_USEDEFAULTCURSORS
+        }
+    }
+    let (src, mut e): (IDropSource, _) = (Source.into(), DROPEFFECT_NONE);
+    unsafe { DoDragDrop(data, &src, allowed, &mut e) }.ok()?;
+    Ok(e)
+}
+
 /// 在 UI 執行緒呼叫一次。
 pub fn register(hwnd: isize, ctx: &Context) {
     if hwnd == 0 {
         return;
     }
+    WINDOW.store(hwnd, Ordering::Relaxed);
     unsafe {
         // 拖放與剪貼簿需要 OLE；重複初始化無害
         let _ = OleInitialize(None);
@@ -256,6 +407,18 @@ mod tests {
         assert_eq!(std::fs::read_to_string(kept[0].join("內/a.txt")).unwrap(), "1");
         assert_eq!(std::fs::read_to_string(&kept[1]).unwrap(), "2");
         std::fs::remove_dir_all(kept[1].parent().unwrap()).unwrap();
+    }
+
+    /// 最大化或上層有別的視窗時，游標不會離開視窗範圍，也要能拖出去
+    #[test]
+    fn hands_the_drag_over() {
+        let inside = Spot { held: true, over_us: true, active: true, edge: false };
+        assert!(!leaves(inside));
+        assert!(leaves(Spot { over_us: false, ..inside }));
+        assert!(leaves(Spot { active: false, ..inside }));
+        assert!(leaves(Spot { edge: true, ..inside }));
+        // 已經放開的不能交出去，系統會立刻把檔案丟給游標底下的程式
+        assert!(!leaves(Spot { held: false, over_us: false, active: false, edge: true }));
     }
 
     #[test]

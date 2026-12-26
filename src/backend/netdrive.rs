@@ -42,7 +42,7 @@ pub fn connect(hwnd: isize, share: Option<&Path>) -> Result<Option<char>, String
     let r = super::ops::sta(|| unsafe { WNetConnectionDialog1W(&mut dlg) });
     outcome(r)
         .map(|ok| if ok { letter(dlg.dwDevNum) } else { None })
-        .map_err(|m| format!("無法連線網路磁碟機：{m}"))
+        .map_err(|m| trf!("無法連線網路磁碟機：{}", m))
 }
 
 /// 1 = A:；沒有指定代號時不是 1 到 26
@@ -67,7 +67,7 @@ pub fn disconnect(hwnd: isize, drive: Option<char>) -> Result<bool, String> {
             unsafe { WNetDisconnectDialog1W(&dlg) }
         }
     });
-    outcome(r).map_err(|m| format!("無法中斷網路磁碟機：{m}"))
+    outcome(r).map_err(|m| trf!("無法中斷網路磁碟機：{}", m))
 }
 
 /// 磁碟機連到哪個共用資料夾，寫法同檔案總管：「share (\\server)」

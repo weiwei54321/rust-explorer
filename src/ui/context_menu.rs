@@ -13,6 +13,7 @@ use eframe::egui::{
 };
 
 use super::text_clipped;
+use crate::addons::Spot;
 use crate::model::*;
 use crate::plugins::{Plugin, Plugins, Tool};
 use crate::tags;
@@ -108,6 +109,9 @@ struct Info {
     /// 目標在這個 ZIP 裡面
     zip: Option<PathBuf>,
     plugins: Plugins,
+    /// 開啟中的自訂插件：(代號, 名稱)，已經挑過適用的
+    /// 插件：(名稱, 動作)
+    addons: Vec<(String, Action)>,
     tag: Option<usize>,
     has_tag: bool,
 }
@@ -132,17 +136,17 @@ fn build(i: &Info) -> Menu {
 
 /// ZIP 裡的項目是唯讀的，只能開啟、複製或解出來。
 fn in_zip(i: &Info, zip: &Path) -> Menu {
-    let mut v = vec![Item::cmd(g::OPEN, "開啟", "Enter", Action::Open(i.paths.clone()))];
+    let mut v = vec![Item::cmd(g::OPEN, tr!("開啟"), "Enter", Action::Open(i.paths.clone()))];
     if let ([d], 1) = (i.paths.as_slice(), i.dirs) {
-        v.push(Item::cmd(g::NEW_WINDOW, "在新分頁中開啟", "", Action::NewTab(Some(Location::Path(d.clone())))));
+        v.push(Item::cmd(g::NEW_WINDOW, tr!("在新分頁中開啟"), "", Action::NewTab(Some(Location::Path(d.clone())))));
     }
     v.push(Item::sep());
-    v.push(Item::cmd(g::COPY, "複製", "Ctrl+C", Action::Copy));
+    v.push(Item::cmd(g::COPY, tr!("複製"), "Ctrl+C", Action::Copy));
     if let Some(dest) = zip.parent() {
         let a = Action::DropFiles { paths: i.paths.clone(), dest: dest.to_path_buf(), copy: true };
-        v.push(Item::cmd(g::FOLDER_OPEN, "解壓縮到 ZIP 所在的資料夾", "", a));
+        v.push(Item::cmd(g::FOLDER_OPEN, tr!("解壓縮到 ZIP 所在的資料夾"), "", a));
     }
-    v.push(Item::cmd(g::LINK, "複製路徑", "Ctrl+Shift+C", Action::CopyPathText));
+    v.push(Item::cmd(g::LINK, tr!("複製路徑"), "Ctrl+Shift+C", Action::CopyPathText));
     Menu { icons: vec![], items: v }
 }
 
@@ -153,79 +157,79 @@ fn for_items(i: &Info) -> Menu {
     // 磁碟不能剪下、刪除或改名
     let movable = !i.has_drive;
     let icons = vec![
-        Item::cmd(g::CUT, "剪下", "Ctrl+X", Action::Cut).on(movable),
-        Item::cmd(g::COPY, "複製", "Ctrl+C", Action::Copy),
-        Item::cmd(g::RENAME, "重新命名", "F2", Action::StartRename).on(movable && i.listed),
-        Item::cmd(g::SHARE, "分享", "", Action::Share).on(i.dirs == 0),
-        Item::cmd(g::DELETE, "刪除", "Delete", Action::Delete { permanent: false }).on(movable),
+        Item::cmd(g::CUT, tr!("剪下"), "Ctrl+X", Action::Cut).on(movable),
+        Item::cmd(g::COPY, tr!("複製"), "Ctrl+C", Action::Copy),
+        Item::cmd(g::RENAME, tr!("重新命名"), "F2", Action::StartRename).on(movable && i.listed),
+        Item::cmd(g::SHARE, tr!("分享"), "", Action::Share).on(i.dirs == 0),
+        Item::cmd(g::DELETE, tr!("刪除"), "Delete", Action::Delete { permanent: false }).on(movable),
     ];
-    let mut v = vec![Item::cmd(g::OPEN, "開啟", "Enter", Action::Open(i.paths.clone()))];
+    let mut v = vec![Item::cmd(g::OPEN, tr!("開啟"), "Enter", Action::Open(i.paths.clone()))];
     if i.plugins.on(Plugin::QuickLook) {
-        v.push(Item::cmd(g::EYE, "快速預覽", "空白鍵", Action::TogglePreview));
+        v.push(Item::cmd(g::EYE, tr!("快速預覽"), tr!("空白鍵"), Action::TogglePreview));
     }
     if let Some(d) = &dir {
-        v.push(Item::cmd(g::NEW_WINDOW, "在新分頁中開啟", "", Action::NewTab(Some(Location::Path(d.clone())))));
+        v.push(Item::cmd(g::NEW_WINDOW, tr!("在新分頁中開啟"), "", Action::NewTab(Some(Location::Path(d.clone())))));
     }
     if let Some(f) = &file {
-        v.push(Item::cmd(g::OPEN_WITH, "選擇其他應用程式開啟…", "", Action::OpenWith(f.clone())));
+        v.push(Item::cmd(g::OPEN_WITH, tr!("選擇其他應用程式開啟…"), "", Action::OpenWith(f.clone())));
         if i.scattered {
-            v.push(Item::cmd(g::FOLDER_OPEN, "開啟檔案位置", "", Action::RevealInFolder(f.clone())));
+            v.push(Item::cmd(g::FOLDER_OPEN, tr!("開啟檔案位置"), "", Action::RevealInFolder(f.clone())));
         }
     }
     if let Some(d) = &dir {
         v.push(if i.pinned {
-            Item::cmd(g::UNPIN, "從快速存取取消釘選", "", Action::Unpin(d.clone()))
+            Item::cmd(g::UNPIN, tr!("從快速存取取消釘選"), "", Action::Unpin(d.clone()))
         } else {
-            Item::cmd(g::PIN, "釘選到快速存取", "", Action::Pin(d.clone()))
+            Item::cmd(g::PIN, tr!("釘選到快速存取"), "", Action::Pin(d.clone()))
         });
     }
     if let Some(p) = &i.share {
-        v.push(Item::cmd(g::MAP_DRIVE, "連線網路磁碟機…", "", Action::ConnectDrive(Some(p.clone()))));
+        v.push(Item::cmd(g::MAP_DRIVE, tr!("連線網路磁碟機…"), "", Action::ConnectDrive(Some(p.clone()))));
     }
     if let Some(c) = i.net_drive {
-        v.push(Item::cmd(g::UNMAP_DRIVE, "中斷連線", "", Action::DisconnectDrive(Some(c))));
+        v.push(Item::cmd(g::UNMAP_DRIVE, tr!("中斷連線"), "", Action::DisconnectDrive(Some(c))));
     }
     if let Some(f) = &file {
         v.push(if i.favorite {
-            Item::cmd(g::STAR_FILL, "從我的最愛移除", "", Action::RemoveFavorite(f.clone()))
+            Item::cmd(g::STAR_FILL, tr!("從我的最愛移除"), "", Action::RemoveFavorite(f.clone()))
         } else {
-            Item::cmd(g::STAR, "新增至我的最愛", "", Action::AddFavorite(f.clone()))
+            Item::cmd(g::STAR, tr!("新增至我的最愛"), "", Action::AddFavorite(f.clone()))
         });
         if i.recent {
-            v.push(Item::cmd(g::CLOCK, "從最近使用移除", "", Action::RemoveRecent(f.clone())));
+            v.push(Item::cmd(g::CLOCK, tr!("從最近使用移除"), "", Action::RemoveRecent(f.clone())));
         }
     }
     v.push(Item::sep());
     if movable {
-        v.push(Item::cmd(g::ZIP, "壓縮成 ZIP 檔案", "", Action::Compress));
+        v.push(Item::cmd(g::ZIP, tr!("壓縮成 ZIP 檔案"), "", Action::Compress));
     }
     if let Some(f) = file.filter(|f| is_archive(f)) {
-        v.push(Item::cmd(g::FOLDER_OPEN, "全部解壓縮…", "", Action::Extract(f)));
+        v.push(Item::cmd(g::FOLDER_OPEN, tr!("全部解壓縮…"), "", Action::Extract(f)));
     }
-    v.push(Item::cmd(g::LINK, "複製路徑", "Ctrl+Shift+C", Action::CopyPathText));
+    v.push(Item::cmd(g::LINK, tr!("複製路徑"), "Ctrl+Shift+C", Action::CopyPathText));
     if i.plugins.on(Plugin::Tags) {
         let mut colors: Vec<Item> = tags::COLORS
             .iter()
             .enumerate()
             .map(|(k, (name, c))| {
                 let icon = if i.tag == Some(k) { g::CHECK } else { g::TAG };
-                Item { tint: Some(*c), ..Item::cmd(icon, name, "", Action::SetTag(i.paths.clone(), Some(k))) }
+                Item { tint: Some(*c), ..Item::cmd(icon, crate::i18n::tr(name), "", Action::SetTag(i.paths.clone(), Some(k))) }
             })
             .collect();
         colors.push(Item::sep());
-        colors.push(Item::cmd("", "移除標籤", "", Action::SetTag(i.paths.clone(), None)).on(i.has_tag));
-        v.push(Item::sub(g::TAG, "顏色標籤", colors));
+        colors.push(Item::cmd("", tr!("移除標籤"), "", Action::SetTag(i.paths.clone(), None)).on(i.has_tag));
+        v.push(Item::sub(g::TAG, tr!("顏色標籤"), colors));
     }
     let more = tools(i, dir.is_some());
     if !more.is_empty() {
-        v.push(Item::sub(g::GEAR, "工具", more));
+        v.push(Item::sub(g::PUZZLE, tr!("工具"), more));
     }
     if let Some(d) = dir {
-        v.push(Item::cmd(g::TERMINAL, "在終端機中開啟", "", Action::OpenTerminal(d)));
+        v.push(Item::cmd(g::TERMINAL, tr!("在終端機中開啟"), "", Action::OpenTerminal(d)));
     }
-    v.push(Item::cmd(g::PROPERTIES, "內容", "Alt+Enter", Action::Properties(i.paths.clone())));
+    v.push(Item::cmd(g::PROPERTIES, tr!("內容"), "Alt+Enter", Action::Properties(i.paths.clone())));
     v.push(Item::sep());
-    v.push(Item::cmd(g::MORE, "顯示更多選項", "", Action::ShowNativeMenu(MenuTarget::Items(i.paths.clone()))));
+    v.push(Item::cmd(g::MORE, tr!("顯示更多選項"), "", Action::ShowNativeMenu(MenuTarget::Items(i.paths.clone()))));
     Menu { icons, items: v }
 }
 
@@ -238,13 +242,17 @@ fn tools(i: &Info, one_dir: bool) -> Vec<Item> {
         }
     };
     let files = i.paths.len() - i.dirs.min(i.paths.len());
-    add(Plugin::Shelf, !i.paths.is_empty() && !i.has_drive, "加入暫存籃", Action::ShelfAdd(i.paths.clone()));
-    add(Plugin::BatchRename, i.paths.len() > 1 && i.listed && !i.has_drive, "批次重新命名…", Action::OpenTool(Tool::BatchRename));
-    add(Plugin::Checksum, i.paths.len() == 1 && files == 1, "檔案雜湊值…", Action::OpenTool(Tool::Checksum));
+    add(Plugin::Shelf, !i.paths.is_empty() && !i.has_drive, tr!("加入暫存籃"), Action::ShelfAdd(i.paths.clone()));
+    add(Plugin::BatchRename, i.paths.len() > 1 && i.listed && !i.has_drive, tr!("批次重新命名…"), Action::OpenTool(Tool::BatchRename));
+    add(Plugin::Checksum, i.paths.len() == 1 && files == 1, tr!("檔案雜湊值…"), Action::OpenTool(Tool::Checksum));
     let folder = one_dir || i.paths.is_empty() && i.dir.is_some();
-    add(Plugin::DiskMap, folder, "空間分析…", Action::OpenTool(Tool::DiskMap));
-    add(Plugin::Duplicates, i.paths.is_empty() && i.dir.is_some(), "尋找重複檔案…", Action::OpenTool(Tool::Duplicates));
-    add(Plugin::BatchRename, i.paths.is_empty() && i.dir.is_some(), "批次重新命名…", Action::OpenTool(Tool::BatchRename));
+    add(Plugin::DiskMap, folder, tr!("空間分析…"), Action::OpenTool(Tool::DiskMap));
+    add(Plugin::Duplicates, i.paths.is_empty() && i.dir.is_some(), tr!("尋找重複檔案…"), Action::OpenTool(Tool::Duplicates));
+    add(Plugin::BatchRename, i.paths.is_empty() && i.dir.is_some(), tr!("批次重新命名…"), Action::OpenTool(Tool::BatchRename));
+    if !v.is_empty() && !i.addons.is_empty() {
+        v.push(Item::sep());
+    }
+    v.extend(i.addons.iter().map(|(name, a)| Item::cmd(g::PUZZLE, name, "", a.clone())));
     v
 }
 
@@ -269,57 +277,57 @@ fn background(i: &Info) -> Menu {
             .map(|(m, h)| Item { hint: h, ..radio(i.view == Some(m), m.label(), Action::SetView(m)) })
             .collect();
         view.push(Item::sep());
-        view.push(check(i.details_pane, "詳細資料窗格", Action::ToggleDetailsPane));
-        view.push(check(i.checkboxes, "項目核取方塊", Action::ToggleCheckboxes));
-        view.push(check(i.extensions, "副檔名", Action::ToggleExtensions));
-        view.push(check(i.hidden, "隱藏的項目", Action::ToggleHidden));
+        view.push(check(i.details_pane, tr!("詳細資料窗格"), Action::ToggleDetailsPane));
+        view.push(check(i.checkboxes, tr!("項目核取方塊"), Action::ToggleCheckboxes));
+        view.push(check(i.extensions, tr!("副檔名"), Action::ToggleExtensions));
+        view.push(check(i.hidden, tr!("隱藏的項目"), Action::ToggleHidden));
 
         let mut sort: Vec<Item> =
             SortKey::ALL.into_iter().map(|k| radio(i.sort == Some(k), k.label(), Action::SetSort(k))).collect();
         sort.push(Item::sep());
-        sort.push(radio(i.ascending, "遞增", Action::SetAscending(true)));
-        sort.push(radio(!i.ascending, "遞減", Action::SetAscending(false)));
+        sort.push(radio(i.ascending, tr!("遞增"), Action::SetAscending(true)));
+        sort.push(radio(!i.ascending, tr!("遞減"), Action::SetAscending(false)));
 
-        let mut group: Vec<Item> = vec![radio(i.group.is_none(), "(無)", Action::SetGroup(None))];
+        let mut group: Vec<Item> = vec![radio(i.group.is_none(), tr!("(無)"), Action::SetGroup(None))];
         group.extend(
             SortKey::ALL.into_iter().map(|k| radio(i.group == Some(k), k.label(), Action::SetGroup(Some(k)))),
         );
-        v.push(Item::sub(g::GRID, "檢視", view));
-        v.push(Item::sub(g::SORT, "排序方式", sort));
-        v.push(Item::sub(g::VIEW, "分組方式", group));
+        v.push(Item::sub(g::GRID, tr!("檢視"), view));
+        v.push(Item::sub(g::SORT, tr!("排序方式"), sort));
+        v.push(Item::sub(g::VIEW, tr!("分組方式"), group));
         v.push(Item::sep());
     }
-    v.push(Item::cmd(g::REFRESH, "重新整理", "F5", Action::Refresh));
-    v.push(Item::cmd(g::PASTE, "貼上", "Ctrl+V", Action::Paste).on(i.can_paste && i.dir.is_some()));
-    v.push(Item::cmd(g::UNDO, "復原", "Ctrl+Z", Action::Undo).on(i.can_undo));
-    v.push(Item::cmd(g::REDO, "重做", "Ctrl+Y", Action::Redo).on(i.can_redo));
+    v.push(Item::cmd(g::REFRESH, tr!("重新整理"), "F5", Action::Refresh));
+    v.push(Item::cmd(g::PASTE, tr!("貼上"), "Ctrl+V", Action::Paste).on(i.can_paste && i.dir.is_some()));
+    v.push(Item::cmd(g::UNDO, tr!("復原"), "Ctrl+Z", Action::Undo).on(i.can_undo));
+    v.push(Item::cmd(g::REDO, tr!("重做"), "Ctrl+Y", Action::Redo).on(i.can_redo));
     if i.drives_page {
         v.push(Item::sep());
-        v.push(Item::cmd(g::MAP_DRIVE, "連線網路磁碟機…", "", Action::ConnectDrive(None)));
-        v.push(Item::cmd(g::UNMAP_DRIVE, "中斷網路磁碟機連線…", "", Action::DisconnectDrive(None)));
+        v.push(Item::cmd(g::MAP_DRIVE, tr!("連線網路磁碟機…"), "", Action::ConnectDrive(None)));
+        v.push(Item::cmd(g::UNMAP_DRIVE, tr!("中斷網路磁碟機連線…"), "", Action::DisconnectDrive(None)));
     }
     if let Some(d) = &i.dir {
         v.push(Item::sep());
         v.push(Item::sub(
             g::ADD_CIRCLE,
-            "新增",
+            tr!("新增"),
             vec![
-                Item::cmd(g::NEW_FOLDER, "資料夾", "Ctrl+Shift+N", Action::NewFolder),
-                Item::cmd(g::FILE, "文字文件", "", Action::NewTextFile),
+                Item::cmd(g::NEW_FOLDER, tr!("資料夾"), "Ctrl+Shift+N", Action::NewFolder),
+                Item::cmd(g::FILE, tr!("文字文件"), "", Action::NewTextFile),
             ],
         ));
-        v.push(Item::cmd(g::TERMINAL, "在終端機中開啟", "", Action::OpenTerminal(d.clone())));
+        v.push(Item::cmd(g::TERMINAL, tr!("在終端機中開啟"), "", Action::OpenTerminal(d.clone())));
         let more = tools(i, false);
         if !more.is_empty() {
-            v.push(Item::sub(g::GEAR, "工具", more));
+            v.push(Item::sub(g::PUZZLE, tr!("工具"), more));
         }
-        v.push(Item::cmd(g::PROPERTIES, "內容", "", Action::Properties(vec![d.clone()])));
+        v.push(Item::cmd(g::PROPERTIES, tr!("內容"), "", Action::Properties(vec![d.clone()])));
         v.push(Item::sep());
-        v.push(Item::cmd(g::MORE, "顯示更多選項", "", Action::ShowNativeMenu(MenuTarget::Background)));
+        v.push(Item::cmd(g::MORE, tr!("顯示更多選項"), "", Action::ShowNativeMenu(MenuTarget::Background)));
     }
     // 跟 Windows 11 一樣，背景選單只有可貼上時才有圖示列
     let icons = if i.can_paste && i.dir.is_some() {
-        vec![Item::cmd(g::PASTE, "貼上", "Ctrl+V", Action::Paste)]
+        vec![Item::cmd(g::PASTE, tr!("貼上"), "Ctrl+V", Action::Paste)]
     } else {
         vec![]
     };
@@ -339,6 +347,8 @@ fn uses_selection(a: &Action) -> bool {
             | Action::Share
             | Action::TogglePreview
             | Action::OpenTool(_)
+            | Action::AddonRun(_)
+            | Action::AddonButton(..)
     )
 }
 
@@ -428,6 +438,16 @@ fn gather(st: &AppState, target: &MenuTarget) -> Info {
         plugins: st.settings.plugins,
         ..Info::default()
     };
+    // 本機頁列的是磁碟，不是可以交給插件處理的檔案
+    let picked = !paths.is_empty() && !matches!(tab.location, Location::ThisPc | Location::Network | Location::Zip { .. });
+    let fits = |a: &&crate::addons::Addon| a.on && a.manifest.when.fits(info.dir.is_some(), picked);
+    for a in st.addons.list.iter().filter(fits) {
+        let name = &a.manifest.name;
+        info.addons.push((name.clone(), Action::AddonRun(a.id.clone())));
+        for b in a.manifest.buttons.iter().filter(|b| b.place == Spot::Menu) {
+            info.addons.push((trf!("{}：{}", name, b.label), Action::AddonButton(a.id.clone(), b.function.clone())));
+        }
+    }
     if paths.is_empty() {
         return info;
     }

@@ -15,17 +15,20 @@ use eframe::egui::{
 };
 
 use super::text_clipped;
+use crate::backend::dialog::Pick;
 use crate::backend::hash::{self, Algorithm};
 use crate::backend::listing::format_size;
 use crate::backend::scan::{self, Node, Same, Seen, Task};
 use crate::backend::{ops, places, zipfs};
+use crate::i18n;
 use crate::model::*;
 use crate::plugins::{Plugin, Tool};
 use crate::tags;
 use crate::theme::{self, g};
 
 pub struct OpenTool {
-    tool: Tool,
+    /// 標題列的圖示與文字；自己畫標題的視窗不用
+    head: (&'static str, &'static str),
     state: State,
 }
 
@@ -37,50 +40,97 @@ enum State {
     Disk(Disk),
     Same(Duplicates),
     Hash(Checksum),
+    Settings(super::settings::View),
+    Update(super::update::View),
+    Addon(super::addons::Review),
+    Confirm(super::addons::Confirm),
+    Message(super::addons::Message),
+    Ask(super::addons::Ask),
+    Gate(super::addons::Gate),
 }
 
-const REMOTE: &str = "網路位置和壓縮檔裡面不支援這項功能。";
-
 impl OpenTool {
+    fn other(state: State) -> Self {
+        OpenTool { head: ("", ""), state }
+    }
+    pub fn settings() -> Self {
+        Self::other(State::Settings(Default::default()))
+    }
+    pub fn update() -> Self {
+        Self::other(State::Update(Default::default()))
+    }
+    /// 自訂插件的檢查結果
+    pub fn addon(r: super::addons::Review) -> Self {
+        Self::other(State::Addon(r))
+    }
+    /// 執行前讓使用者看插件要做什麼
+    pub fn confirm(c: super::addons::Confirm) -> Self {
+        Self::other(State::Confirm(c))
+    }
+    pub fn message(m: super::addons::Message) -> Self {
+        Self::other(State::Message(m))
+    }
+    /// 插件問使用者問題
+    pub fn ask(a: super::addons::Ask) -> Self {
+        Self::other(State::Ask(a))
+    }
+    /// 插件能讀檔案又能連網，執行前先問
+    pub fn gate(g: super::addons::Gate) -> Self {
+        Self::other(State::Gate(g))
+    }
+    /// 關係到安全或設定的視窗；這時插件不能改外觀，警告才不會被弄得看不清楚
+    pub fn trusted(&self) -> bool {
+        matches!(self.state, State::Settings(_) | State::Update(_) | State::Addon(_) | State::Confirm(_) | State::Ask(_) | State::Gate(_))
+    }
+
     pub fn new(tool: Tool, ctx: &Context, st: &AppState) -> Self {
         let state = match tool {
             Tool::Palette => State::Palette(Palette::new(st)),
             Tool::BatchRename => Rename::new(st),
             Tool::DiskMap => match folder_target(st) {
-                None => State::Nothing("請先打開或選取一個資料夾。"),
-                Some(p) if !scan::allowed(&p) => State::Nothing(REMOTE),
+                None => State::Nothing(tr!("請先開啟或選取一個資料夾。")),
+                Some(p) if !scan::allowed(&p) => State::Nothing(tr!("網路位置和壓縮檔裡面不支援這項功能。")),
                 Some(p) => State::Disk(Disk::new(ctx, p)),
             },
             Tool::Duplicates => match st.tab().location.path() {
-                None => State::Nothing("請先打開要尋找的資料夾。"),
-                Some(p) if !scan::allowed(p) => State::Nothing(REMOTE),
+                None => State::Nothing(tr!("請先開啟要尋找的資料夾。")),
+                Some(p) if !scan::allowed(p) => State::Nothing(tr!("網路位置和壓縮檔裡面不支援這項功能。")),
                 Some(p) => State::Same(Duplicates::new(ctx, p.to_path_buf())),
             },
             Tool::Checksum => match file_target(st) {
-                None => State::Nothing("請先選取一個檔案。"),
-                Some(p) if zipfs::inside(&p).is_some() => State::Nothing("請先把檔案從壓縮檔解壓縮出來。"),
+                None => State::Nothing(tr!("請先選取一個檔案。")),
+                Some(p) if zipfs::inside(&p).is_some() => State::Nothing(tr!("請先把檔案從壓縮檔解壓縮出來。")),
                 Some(p) => State::Hash(Checksum::new(ctx, p)),
             },
         };
-        OpenTool { tool, state }
+        let p = tool.plugin();
+        OpenTool { head: (p.glyph(), p.name()), state }
     }
 }
 
 pub fn show(ctx: &Context, st: &mut AppState, out: &mut Vec<Action>) {
     let Some(mut t) = st.tool.take() else { return };
+    let (glyph, title) = t.head;
     match &mut t.state {
         State::Palette(p) => p.show(ctx, out),
         State::Nothing(m) => {
-            card(ctx, t.tool, vec2(380.0, 0.0), out, |ui, _| {
+            card(ctx, glyph, title, vec2(380.0, 0.0), out, |ui, _| {
                 ui.add_space(4.0);
                 ui.label(egui::RichText::new(*m).color(theme::c().text_dim));
                 ui.add_space(8.0);
             });
         }
-        State::Rename(r) => card(ctx, t.tool, vec2(720.0, 600.0), out, |ui, out| r.show(ui, out)),
-        State::Disk(d) => card(ctx, t.tool, vec2(1040.0, 720.0), out, |ui, out| d.show(ui, out)),
-        State::Same(d) => card(ctx, t.tool, vec2(780.0, 640.0), out, |ui, out| d.show(ui, out)),
-        State::Hash(h) => card(ctx, t.tool, vec2(620.0, 0.0), out, |ui, out| h.show(ui, out)),
+        State::Rename(r) => card(ctx, glyph, title, vec2(720.0, 600.0), out, |ui, out| r.show(ui, out)),
+        State::Disk(d) => card(ctx, glyph, title, vec2(1040.0, 720.0), out, |ui, out| d.show(ui, out)),
+        State::Same(d) => card(ctx, glyph, title, vec2(780.0, 640.0), out, |ui, out| d.show(ui, out)),
+        State::Hash(h) => card(ctx, glyph, title, vec2(620.0, 0.0), out, |ui, out| h.show(ui, out)),
+        State::Settings(v) => v.show(ctx, st, out),
+        State::Update(v) => v.show(ctx, st, out),
+        State::Addon(v) => v.show(ctx, st, out),
+        State::Confirm(v) => v.show(ctx, st, out),
+        State::Message(v) => v.show(ctx, st, out),
+        State::Ask(v) => v.show(ctx, st, out),
+        State::Gate(v) => v.show(ctx, st, out),
     }
     st.tool = Some(t);
 }
@@ -110,12 +160,19 @@ fn file_target(st: &AppState) -> Option<PathBuf> {
 
 // ───────────── 共用元件 ─────────────
 
-fn frame(ctx: &Context) -> Frame {
+pub(super) fn frame(ctx: &Context) -> Frame {
     Frame::popup(&ctx.global_style()).fill(theme::c().menu).corner_radius(CornerRadius::same(8)).inner_margin(Margin::same(18))
 }
 
 /// 置中的視窗。`size.y` 為 0 時高度隨內容。
-fn card(ctx: &Context, tool: Tool, size: Vec2, out: &mut Vec<Action>, content: impl FnOnce(&mut Ui, &mut Vec<Action>)) {
+pub(super) fn card(
+    ctx: &Context,
+    glyph: &str,
+    title: &str,
+    size: Vec2,
+    out: &mut Vec<Action>,
+    content: impl FnOnce(&mut Ui, &mut Vec<Action>),
+) {
     let room = ctx.content_rect().size() - Vec2::splat(76.0);
     let (w, h) = (size.x.min(room.x), size.y.min(room.y));
     let mut close = false;
@@ -126,12 +183,11 @@ fn card(ctx: &Context, tool: Tool, size: Vec2, out: &mut Vec<Action>, content: i
         }
         ui.spacing_mut().item_spacing = vec2(8.0, 6.0);
         let (r, _) = ui.allocate_exact_size(vec2(w, 30.0), Sense::hover());
-        let p = tool.plugin();
         let c = theme::c();
-        ui.painter().text(pos2(r.left() + 9.0, r.center().y), Align2::CENTER_CENTER, p.glyph(), theme::glyph(16.0), c.accent);
-        ui.painter().text(pos2(r.left() + 28.0, r.center().y), Align2::LEFT_CENTER, p.name(), theme::bold(14.0), c.text);
+        ui.painter().text(pos2(r.left() + 9.0, r.center().y), Align2::CENTER_CENTER, glyph, theme::glyph(16.0), c.accent);
+        ui.painter().text(pos2(r.left() + 28.0, r.center().y), Align2::LEFT_CENTER, title, theme::bold(14.0), c.text);
         let x = Rect::from_center_size(pos2(r.right() - 13.0, r.center().y), Vec2::splat(28.0));
-        close = icon_button(ui, x, "tool_close", g::CLOSE, 10.0, true).on_hover_text("關閉 (Esc)").clicked();
+        close = icon_button(ui, x, "tool_close", g::CLOSE, 10.0, true).on_hover_text(tr!("關閉 (Esc)")).clicked();
         ui.add_space(6.0);
         content(ui, out);
     });
@@ -140,7 +196,7 @@ fn card(ctx: &Context, tool: Tool, size: Vec2, out: &mut Vec<Action>, content: i
     }
 }
 
-fn icon_button(ui: &Ui, r: Rect, id: &str, glyph: &str, size: f32, on: bool) -> Response {
+pub(super) fn icon_button(ui: &Ui, r: Rect, id: &str, glyph: &str, size: f32, on: bool) -> Response {
     let resp = ui.interact(r, Id::unique("tool_icon").with(id), if on { Sense::click() } else { Sense::hover() });
     if on && resp.hovered() {
         ui.painter().rect_filled(r, 4.0, theme::overlay(if resp.is_pointer_button_down_on() { 10 } else { 18 }));
@@ -150,11 +206,11 @@ fn icon_button(ui: &Ui, r: Rect, id: &str, glyph: &str, size: f32, on: bool) -> 
     resp
 }
 
-fn text_width(ui: &Ui, s: &str) -> f32 {
+pub(super) fn text_width(ui: &Ui, s: &str) -> f32 {
     ui.painter().layout_no_wrap(s.to_owned(), theme::body(), Color32::WHITE).size().x
 }
 
-fn button(ui: &mut Ui, label: &str, primary: bool, on: bool) -> bool {
+pub(super) fn button(ui: &mut Ui, label: &str, primary: bool, on: bool) -> bool {
     let w = text_width(ui, label) + 28.0;
     let (r, resp) = ui.allocate_exact_size(vec2(w, 32.0), if on { Sense::click() } else { Sense::hover() });
     let c = theme::c();
@@ -175,7 +231,7 @@ fn button(ui: &mut Ui, label: &str, primary: bool, on: bool) -> bool {
 }
 
 /// 有底色的單行輸入框。
-fn field(ui: &mut Ui, id: &str, text: &mut String, w: f32, h: f32, hint: &str) -> Response {
+pub(super) fn field(ui: &mut Ui, id: &str, text: &mut String, w: f32, h: f32, hint: &str) -> Response {
     let (r, _) = ui.allocate_exact_size(vec2(w, h), Sense::hover());
     let id = Id::unique("tool_field").with(id);
     let c = theme::c();
@@ -193,7 +249,7 @@ fn field(ui: &mut Ui, id: &str, text: &mut String, w: f32, h: f32, hint: &str) -
     ui.put(r.shrink2(vec2(10.0, 2.0)), edit)
 }
 
-fn paint_check(ui: &Ui, r: Rect, on: bool, hot: bool) {
+pub(super) fn paint_check(ui: &Ui, r: Rect, on: bool, hot: bool) {
     let c = theme::c();
     if on {
         ui.painter().rect_filled(r, 3.0, c.accent);
@@ -204,7 +260,7 @@ fn paint_check(ui: &Ui, r: Rect, on: bool, hot: bool) {
     }
 }
 
-fn check(ui: &mut Ui, on: &mut bool, label: &str) {
+pub(super) fn check(ui: &mut Ui, on: &mut bool, label: &str) {
     let w = text_width(ui, label) + 26.0;
     let (r, resp) = ui.allocate_exact_size(vec2(w, 30.0), Sense::click());
     if resp.clicked() {
@@ -215,7 +271,7 @@ fn check(ui: &mut Ui, on: &mut bool, label: &str) {
     ui.painter().text(pos2(r.left() + 24.0, r.center().y), Align2::LEFT_CENTER, label, theme::body(), theme::c().text);
 }
 
-fn dim(ui: &mut Ui, s: &str) {
+pub(super) fn dim(ui: &mut Ui, s: &str) {
     ui.label(egui::RichText::new(s).color(theme::c().text_dim));
 }
 
@@ -244,7 +300,7 @@ fn thousands(n: u64) -> String {
 }
 
 /// 整列可點的清單列；回傳 (範圍, 回應)。
-fn row(ui: &mut Ui, h: f32, active: bool) -> (Rect, Response) {
+pub(super) fn row(ui: &mut Ui, h: f32, active: bool) -> (Rect, Response) {
     let (r, resp) = ui.allocate_exact_size(vec2(ui.available_width(), h), Sense::click());
     if active || resp.hovered() {
         ui.painter().rect_filled(r, 4.0, theme::overlay(if active { 24 } else { 12 }));
@@ -370,7 +426,7 @@ impl Palette {
             // 沒有指定時，egui 最多只給 400 高
             ui.set_max_height(rows * PALETTE_ROW + 60.0);
             ui.spacing_mut().item_spacing.y = 0.0;
-            let resp = field(ui, "palette", &mut self.query, w, 38.0, "輸入指令、資料夾或路徑");
+            let resp = field(ui, "palette", &mut self.query, w, 38.0, tr!("輸入指令、資料夾或路徑"));
             if std::mem::take(&mut self.fresh) {
                 resp.request_focus();
             }
@@ -380,7 +436,7 @@ impl Palette {
             ui.add_space(10.0);
             let n = self.len();
             if n == 0 {
-                dim(ui, "沒有符合的項目。");
+                dim(ui, tr!("沒有符合的項目。"));
                 ui.add_space(6.0);
                 return;
             }
@@ -413,7 +469,7 @@ impl Palette {
         let cy = r.center().y;
         let icon = pos2(r.left() + 18.0, cy);
         let (glyph, dot, label, detail) = match (self.go, i) {
-            (true, 0) => (g::FOLDER_OPEN, None, format!("前往 {}", self.query.trim()), ""),
+            (true, 0) => (g::FOLDER_OPEN, None, trf!("前往 {}", self.query.trim()), ""),
             _ => {
                 let e = &self.all[self.hits[i - usize::from(self.go)]];
                 (e.glyph, e.dot, e.label.clone(), e.detail.as_str())
@@ -451,89 +507,94 @@ fn commands(st: &AppState) -> Vec<Command> {
         }
     };
 
-    cmd(some, g::OPEN, "開啟", "Enter", Action::Open(sel.clone()));
-    cmd(some && on(Plugin::QuickLook), g::EYE, "快速預覽", "空白鍵", Action::TogglePreview);
-    cmd(some, g::COPY, "複製", "Ctrl+C", Action::Copy);
-    cmd(files && !page, g::CUT, "剪下", "Ctrl+X", Action::Cut);
-    cmd(real && st.can_paste, g::PASTE, "貼上", "Ctrl+V", Action::Paste);
-    cmd(files && !page, g::RENAME, "重新命名", "F2", Action::StartRename);
-    cmd(files && !page, g::DELETE, "刪除", "Delete", Action::Delete { permanent: false });
-    cmd(files && !page, g::ZIP, "壓縮成 ZIP 檔案", "", Action::Compress);
+    cmd(some, g::OPEN, tr!("開啟"), "Enter", Action::Open(sel.clone()));
+    cmd(some && on(Plugin::QuickLook), g::EYE, tr!("快速預覽"), tr!("空白鍵"), Action::TogglePreview);
+    cmd(some, g::COPY, tr!("複製"), "Ctrl+C", Action::Copy);
+    cmd(files && !page, g::CUT, tr!("剪下"), "Ctrl+X", Action::Cut);
+    cmd(real && st.can_paste, g::PASTE, tr!("貼上"), "Ctrl+V", Action::Paste);
+    cmd(files && !page, g::RENAME, tr!("重新命名"), "F2", Action::StartRename);
+    cmd(files && !page, g::DELETE, tr!("刪除"), "Delete", Action::Delete { permanent: false });
+    cmd(files && !page, g::ZIP, tr!("壓縮成 ZIP 檔案"), "", Action::Compress);
     if let Location::Zip { file, .. } = &t.location {
-        cmd(true, g::FOLDER_OPEN, "全部解壓縮", "", Action::Extract(file.clone()));
+        cmd(true, g::FOLDER_OPEN, tr!("全部解壓縮"), "", Action::Extract(file.clone()));
     }
-    cmd(some, g::LINK, "複製路徑", "Ctrl+Shift+C", Action::CopyPathText);
-    cmd(files, g::PROPERTIES, "內容", "Alt+Enter", Action::Properties(sel.clone()));
-    cmd(real, g::NEW_FOLDER, "新增資料夾", "Ctrl+Shift+N", Action::NewFolder);
-    cmd(real, g::FILE, "新增文字文件", "", Action::NewTextFile);
+    cmd(some, g::LINK, tr!("複製路徑"), "Ctrl+Shift+C", Action::CopyPathText);
+    cmd(files, g::PROPERTIES, tr!("內容"), "Alt+Enter", Action::Properties(sel.clone()));
+    cmd(real, g::NEW_FOLDER, tr!("新增資料夾"), "Ctrl+Shift+N", Action::NewFolder);
+    cmd(real, g::FILE, tr!("新增文字文件"), "", Action::NewTextFile);
     if let Some(d) = &here {
-        cmd(true, g::TERMINAL, "在終端機中開啟", "", Action::OpenTerminal(d.clone()));
+        cmd(true, g::TERMINAL, tr!("在終端機中開啟"), "", Action::OpenTerminal(d.clone()));
     }
-    cmd(st.ops.can_undo(), g::UNDO, "復原", "Ctrl+Z", Action::Undo);
-    cmd(st.ops.can_redo(), g::REDO, "重做", "Ctrl+Y", Action::Redo);
-    cmd(!page, g::SELECT_ALL, "全選", "Ctrl+A", Action::SelectAll);
-    cmd(some, g::SELECT_ALL, "全部不選", "Esc", Action::SelectNone);
-    cmd(!page, g::SELECT_ALL, "反向選擇", "", Action::InvertSelection);
+    cmd(st.ops.can_undo(), g::UNDO, tr!("復原"), "Ctrl+Z", Action::Undo);
+    cmd(st.ops.can_redo(), g::REDO, tr!("重做"), "Ctrl+Y", Action::Redo);
+    cmd(!page, g::SELECT_ALL, tr!("全選"), "Ctrl+A", Action::SelectAll);
+    cmd(some, g::SELECT_ALL, tr!("全部不選"), "Esc", Action::SelectNone);
+    cmd(!page, g::SELECT_ALL, tr!("反向選擇"), "", Action::InvertSelection);
 
     for p in Plugin::ALL {
         if let Some(tool) = p.tool().filter(|&t| t != Tool::Palette && on(p)) {
-            cmd(true, p.glyph(), p.name(), "插件", Action::OpenTool(tool));
+            cmd(true, p.glyph(), p.name(), tr!("插件"), Action::OpenTool(tool));
         }
     }
     if on(Plugin::Shelf) {
-        cmd(files, g::SHELF, "加入暫存籃", "", Action::ShelfAdd(sel.clone()));
+        cmd(files, g::SHELF, tr!("加入暫存籃"), "", Action::ShelfAdd(sel.clone()));
         let full = !st.shelf.is_empty();
-        cmd(full && real, g::SHELF, "把暫存籃的項目複製到這裡", "", Action::ShelfPut { copy: true });
-        cmd(full && real, g::SHELF, "把暫存籃的項目移動到這裡", "", Action::ShelfPut { copy: false });
-        cmd(full, g::SHELF, "清空暫存籃", "", Action::ShelfClear);
+        cmd(full && real, g::SHELF, tr!("把暫存籃的項目複製到這裡"), "", Action::ShelfPut { copy: true });
+        cmd(full && real, g::SHELF, tr!("把暫存籃的項目移動到這裡"), "", Action::ShelfPut { copy: false });
+        cmd(full, g::SHELF, tr!("清空暫存籃"), "", Action::ShelfClear);
     }
 
-    cmd(true, g::ADD, "新增分頁", "Ctrl+T", Action::NewTab(None));
-    cmd(true, g::CLOSE, "關閉分頁", "Ctrl+W", Action::CloseTab(st.active));
-    cmd(!t.back.is_empty(), g::BACK, "上一頁", "Alt+←", Action::Back);
-    cmd(!t.forward.is_empty(), g::FORWARD, "下一頁", "Alt+→", Action::Forward);
-    cmd(t.location.parent().is_some(), g::UP, "上一層", "Alt+↑", Action::Up);
-    cmd(true, g::REFRESH, "重新整理", "F5", Action::Refresh);
-    cmd(true, g::MAP_DRIVE, "連線網路磁碟機…", "", Action::ConnectDrive(None));
-    cmd(true, g::UNMAP_DRIVE, "中斷網路磁碟機連線…", "", Action::DisconnectDrive(None));
-    cmd(true, g::DETAILS_PANE, "切換詳細資料窗格", "Alt+P", Action::ToggleDetailsPane);
-    cmd(true, g::EYE, "切換顯示隱藏的項目", "", Action::ToggleHidden);
-    cmd(true, g::FILE, "切換顯示副檔名", "", Action::ToggleExtensions);
-    cmd(true, g::CHECK, "切換項目核取方塊", "", Action::ToggleCheckboxes);
+    cmd(true, g::ADD, tr!("新增分頁"), "Ctrl+T", Action::NewTab(None));
+    cmd(true, g::CLOSE, tr!("關閉分頁"), "Ctrl+W", Action::CloseTab(st.active));
+    cmd(!t.back.is_empty(), g::BACK, tr!("上一頁"), "Alt+←", Action::Back);
+    cmd(!t.forward.is_empty(), g::FORWARD, tr!("下一頁"), "Alt+→", Action::Forward);
+    cmd(t.location.parent().is_some(), g::UP, tr!("上一層"), "Alt+↑", Action::Up);
+    cmd(true, g::REFRESH, tr!("重新整理"), "F5", Action::Refresh);
+    cmd(true, g::MAP_DRIVE, tr!("連線網路磁碟機…"), "", Action::ConnectDrive(None));
+    cmd(true, g::UNMAP_DRIVE, tr!("中斷網路磁碟機連線…"), "", Action::DisconnectDrive(None));
+    cmd(true, g::DETAILS_PANE, tr!("切換詳細資料窗格"), "Alt+P", Action::ToggleDetailsPane);
+    cmd(true, g::EYE, tr!("切換顯示隱藏的項目"), "", Action::ToggleHidden);
+    cmd(true, g::FILE, tr!("切換顯示副檔名"), "", Action::ToggleExtensions);
+    cmd(true, g::CHECK, tr!("切換項目核取方塊"), "", Action::ToggleCheckboxes);
     if !page {
         for (k, m) in ViewMode::ALL.into_iter().enumerate() {
             let keys = format!("Ctrl+Shift+{}", k + 1);
-            cmd(t.view != m, g::GRID, &format!("檢視：{}", m.label()), &keys, Action::SetView(m));
+            cmd(t.view != m, g::GRID, &trf!("檢視：{}", m.label()), &keys, Action::SetView(m));
         }
         for k in SortKey::ALL {
-            cmd(t.sort != k, g::SORT, &format!("排序方式：{}", k.label()), "", Action::SetSort(k));
+            cmd(t.sort != k, g::SORT, &trf!("排序方式：{}", k.label()), "", Action::SetSort(k));
         }
-        cmd(!t.ascending, g::SORT, "排序：遞增", "", Action::SetAscending(true));
-        cmd(t.ascending, g::SORT, "排序：遞減", "", Action::SetAscending(false));
-        cmd(t.group_by.is_some(), g::VIEW, "取消分組", "", Action::SetGroup(None));
+        cmd(!t.ascending, g::SORT, tr!("排序：遞增"), "", Action::SetAscending(true));
+        cmd(t.ascending, g::SORT, tr!("排序：遞減"), "", Action::SetAscending(false));
+        cmd(t.group_by.is_some(), g::VIEW, tr!("取消分組"), "", Action::SetGroup(None));
         for k in SortKey::ALL {
-            cmd(t.group_by != Some(k), g::VIEW, &format!("分組方式：{}", k.label()), "", Action::SetGroup(Some(k)));
+            cmd(t.group_by != Some(k), g::VIEW, &trf!("分組方式：{}", k.label()), "", Action::SetGroup(Some(k)));
         }
-        cmd(!t.filter.is_empty(), g::FILTER, "清除篩選", "", Action::ClearFilter);
+        cmd(!t.filter.is_empty(), g::FILTER, tr!("清除篩選"), "", Action::ClearFilter);
     }
     if on(Plugin::Tags) && files {
         for (k, (name, _)) in tags::COLORS.iter().enumerate() {
-            cmd(true, g::TAG, &format!("標上{name}標籤"), "", Action::SetTag(sel.clone(), Some(k)));
+            cmd(true, g::TAG, &trf!("標上{}標籤", i18n::tr(name)), "", Action::SetTag(sel.clone(), Some(k)));
         }
-        cmd(sel.iter().any(|p| st.tags.get(p).is_some()), g::TAG, "移除標籤", "", Action::SetTag(sel.clone(), None));
+        cmd(sel.iter().any(|p| st.tags.get(p).is_some()), g::TAG, tr!("移除標籤"), "", Action::SetTag(sel.clone(), None));
     }
+    for a in st.addons.list.iter().filter(|a| a.on && a.manifest.when.fits(real, some && !zip)) {
+        cmd(true, g::PUZZLE, &a.manifest.name, tr!("自訂插件"), Action::AddonRun(a.id.clone()));
+    }
+    cmd(true, g::GEAR, tr!("設定"), "Ctrl+,", Action::OpenSettings);
+    cmd(true, g::ADD, tr!("新增自訂插件…"), "", Action::Pick(Pick::Plugin));
     for p in Plugin::ALL {
-        let verb = if on(p) { "關閉" } else { "開啟" };
-        cmd(true, g::GEAR, &format!("{verb}插件：{}", p.name()), "", Action::TogglePlugin(p));
+        let label = if on(p) { trf!("關閉插件：{}", p.name()) } else { trf!("啟用插件：{}", p.name()) };
+        cmd(true, g::PUZZLE, &label, "", Action::TogglePlugin(p));
     }
 
     // 位置
     let mut seen: HashSet<PathBuf> = here.into_iter().collect();
     for (loc, glyph, name) in [
-        (Location::Home, g::HOME, "常用"),
-        (Location::Gallery, g::PICTURE, "圖庫"),
-        (Location::ThisPc, g::THIS_PC, "本機"),
-        (Location::Network, g::NETWORK, "網路"),
+        (Location::Home, g::HOME, tr!("常用")),
+        (Location::Gallery, g::PICTURE, tr!("圖庫")),
+        (Location::ThisPc, g::THIS_PC, tr!("本機")),
+        (Location::Network, g::NETWORK, tr!("網路")),
     ] {
         if t.location != loc {
             v.push(Command { glyph, dot: None, label: name.into(), detail: String::new(), action: Action::Navigate(loc) });
@@ -569,7 +630,7 @@ fn commands(st: &AppState) -> Vec<Command> {
                 glyph: g::TAG,
                 dot: Some(color),
                 label: places::display_name(p),
-                detail: format!("{name}標籤　{}", p.parent().unwrap_or(p).display()),
+                detail: trf!("{}標籤　{}", i18n::tr(name), p.parent().unwrap_or(p).display()),
                 action: Action::RevealInFolder(p.clone()),
             });
         }
@@ -686,7 +747,7 @@ impl Rename {
             })
             .collect();
         if items.is_empty() {
-            return State::Nothing("這裡沒有可以重新命名的項目。請先打開資料夾並選取檔案。");
+            return State::Nothing(tr!("這裡沒有可以重新命名的項目。請先開啟資料夾並選取檔案。"));
         }
         let own: HashSet<&PathBuf> = items.iter().map(|i| &i.path).collect();
         let others = t.entries.iter().filter(|e| !own.contains(&e.path)).filter_map(|e| place(&e.path)).collect();
@@ -705,24 +766,24 @@ impl Rename {
             field(ui, id, text, w - LABEL, 30.0, hint)
         };
         ui.horizontal(|ui| {
-            let f = labelled(ui, "find", "尋找", &mut r.find, half, "");
+            let f = labelled(ui, "find", tr!("尋找"), &mut r.find, half, "");
             if std::mem::take(&mut self.fresh) {
                 f.request_focus();
             }
             ui.add_space(8.0);
-            labelled(ui, "with", "取代為", &mut r.with, half, "空白 = 刪掉找到的文字");
+            labelled(ui, "with", tr!("取代為"), &mut r.with, half, tr!("空白 = 刪掉找到的文字"));
         });
         ui.horizontal(|ui| {
-            labelled(ui, "prefix", "前綴", &mut r.prefix, half, "加在最前面");
+            labelled(ui, "prefix", tr!("前綴"), &mut r.prefix, half, tr!("加在最前面"));
             ui.add_space(8.0);
-            labelled(ui, "suffix", "後綴", &mut r.suffix, half, "加在副檔名之前");
+            labelled(ui, "suffix", tr!("後綴"), &mut r.suffix, half, tr!("加在副檔名之前"));
         });
         ui.horizontal(|ui| {
-            labelled(ui, "name", "新名稱", &mut r.name, half, "空白 = 沿用原本的名稱");
+            labelled(ui, "name", tr!("新名稱"), &mut r.name, half, tr!("空白 = 沿用原本的名稱"));
             ui.add_space(8.0);
-            check(ui, &mut r.number, "編號");
+            check(ui, &mut r.number, tr!("編號"));
             if r.number {
-                for (id, label, text) in [("start", "從", &mut r.start), ("digits", "位數", &mut r.digits)] {
+                for (id, label, text) in [("start", tr!("從"), &mut r.start), ("digits", tr!("位數"), &mut r.digits)] {
                     ui.add_space(4.0);
                     dim(ui, label);
                     field(ui, id, text, 52.0, 30.0, "");
@@ -732,9 +793,9 @@ impl Rename {
             }
         });
         ui.horizontal(|ui| {
-            dim(ui, "大小寫");
+            dim(ui, tr!("大小寫"));
             ui.add_space(6.0);
-            for (c, label) in [(Case::Keep, "不變"), (Case::Upper, "大寫"), (Case::Lower, "小寫")] {
+            for (c, label) in [(Case::Keep, tr!("不變")), (Case::Upper, tr!("大寫")), (Case::Lower, tr!("小寫"))] {
                 let (b, resp) = ui.allocate_exact_size(vec2(52.0, 28.0), Sense::click());
                 if resp.clicked() {
                     r.case = c;
@@ -747,7 +808,7 @@ impl Rename {
                 ui.painter().text(b.center(), Align2::CENTER_CENTER, label, theme::body(), color);
             }
             ui.add_space(16.0);
-            check(ui, &mut r.extension, "包含副檔名");
+            check(ui, &mut r.extension, tr!("包含副檔名"));
         });
 
         if self.done.as_ref() != Some(&self.rules) {
@@ -762,7 +823,7 @@ impl Rename {
         ui.add_space(6.0);
         let c = theme::c();
         let list_h = (ui.available_height() - 48.0).max(60.0);
-        Frame::NONE.fill(c.bg).corner_radius(6.0).inner_margin(Margin::same(6)).show(ui, |ui| {
+        Frame::NONE.fill(c.base).corner_radius(6.0).inner_margin(Margin::same(6)).show(ui, |ui| {
             ui.spacing_mut().item_spacing.y = 0.0;
             ScrollArea::vertical()
                 .id_salt("rename_list")
@@ -797,15 +858,15 @@ impl Rename {
         });
         ui.add_space(4.0);
         ui.horizontal(|ui| {
-            if button(ui, &format!("重新命名 {} 個項目", thousands(changed as u64)), true, changed > 0 && bad == 0) {
+            if button(ui, &trf!("重新命名 {} 個項目", thousands(changed as u64)), true, changed > 0 && bad == 0) {
                 let list = self.items.iter().zip(&self.result).filter(|(i, r)| i.name != r.0);
                 out.push(Action::CloseTool);
                 out.push(Action::RenameMany(list.map(|(i, r)| (i.path.clone(), r.0.clone())).collect()));
             }
             if bad > 0 {
-                ui.colored_label(c.error, format!("{} 個項目的新名稱有問題", thousands(bad as u64)));
+                ui.colored_label(c.error, trf!("{} 個項目的新名稱有問題", thousands(bad as u64)));
             } else {
-                dim(ui, "完成後可以按 Ctrl+Z 整批復原");
+                dim(ui, tr!("完成後可以按 Ctrl+Z 整批復原"));
             }
         });
     }
@@ -871,9 +932,9 @@ fn problems(items: &[Target], names: &[String], others: &HashSet<(PathBuf, Strin
             } else if let Some(m) = ops::bad_name(n) {
                 Some(m)
             } else if count[k] > 1 {
-                Some("名稱重複")
+                Some(tr!("名稱重複"))
             } else if others.contains(k) {
-                Some("資料夾裡已經有這個名稱")
+                Some(tr!("資料夾裡已經有這個名稱"))
             } else {
                 None
             }
@@ -920,8 +981,8 @@ impl Disk {
                 (self.tree, self.task) = (n, None);
             } else {
                 let (f, b) = (t.progress.files.load(Ordering::Relaxed), t.progress.bytes.load(Ordering::Relaxed));
-                let detail = format!("已讀取 {} 個檔案，共 {}", thousands(f), format_size(b));
-                working(ui, &format!("正在分析「{}」…", places::display_name(&self.root)), &detail);
+                let detail = trf!("已讀取 {} 個檔案，共 {}", thousands(f), format_size(b));
+                working(ui, &trf!("正在分析「{}」…", places::display_name(&self.root)), &detail);
                 return;
             }
         }
@@ -936,11 +997,11 @@ impl Disk {
         let map = body.with_max_x(body.right() - if list_w > 0.0 { list_w + 14.0 } else { 0.0 });
         let mut enter = None;
         let mut pick = None;
-        ui.painter().rect_filled(map, 6.0, c.bg);
+        ui.painter().rect_filled(map, 6.0, c.base);
         if node.bytes == 0 {
-            ui.painter().text(map.center(), Align2::CENTER_CENTER, "這個資料夾沒有佔用空間。", theme::body(), c.text_dim);
+            ui.painter().text(map.center(), Align2::CENTER_CENTER, tr!("這個資料夾沒有佔用空間。"), theme::body(), c.text_dim);
         } else if node.children.is_empty() {
-            ui.painter().text(map.center(), Align2::CENTER_CENTER, "檔案都很小，沒有列出細項。", theme::body(), c.text_dim);
+            ui.painter().text(map.center(), Align2::CENTER_CENTER, tr!("檔案都很小，沒有列出細項。"), theme::body(), c.text_dim);
         } else if let Some(i) = treemap(ui, node, map) {
             let n = &node.children[i];
             if n.children.is_empty() { pick = n.path.clone() } else { enter = Some(i) }
@@ -981,19 +1042,19 @@ impl Disk {
         let shown = node.path.clone();
         let mut bottom = ui.new_child(UiBuilder::new().max_rect(full.with_min_y(full.bottom() - 34.0)).id_salt("disk_bottom"));
         bottom.horizontal(|ui| {
-            if let Some(p) = shown.filter(|_| button(ui, "在檔案總管中開啟這個資料夾", false, true)) {
+            if let Some(p) = shown.filter(|_| button(ui, tr!("在檔案總管中開啟這個資料夾"), false, true)) {
                 out.push(Action::CloseTool);
                 out.push(Action::Navigate(Location::Path(p)));
             }
             if let Some(p) = &self.picked {
-                if button(ui, "顯示選取的項目", false, true) {
+                if button(ui, tr!("顯示選取的項目"), false, true) {
                     out.push(Action::CloseTool);
                     out.push(Action::RevealInFolder(p.clone()));
                 }
                 let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), 32.0), Sense::hover());
                 text_clipped(ui, r, Align2::LEFT_CENTER, &p.display().to_string(), theme::body(), c.text_dim);
             } else {
-                dim(ui, "點資料夾可以往裡面看");
+                dim(ui, tr!("點資料夾可以往裡面看"));
             }
         });
         if pick.is_some() {
@@ -1012,13 +1073,13 @@ impl Disk {
             n = &n.children[i];
             names.push(n.name.clone());
         }
-        let total = format!("{}　{} 個檔案", format_size(n.bytes), thousands(n.files));
+        let total = trf!("{}　{} 個檔案", format_size(n.bytes), thousands(n.files));
         let mut to = None;
         let c = theme::c();
         ui.horizontal(|ui| {
             let (r, _) = ui.allocate_exact_size(Vec2::splat(28.0), Sense::hover());
             let up = !self.trail.is_empty();
-            if icon_button(ui, r, "disk_up", g::BACK, 13.0, up).on_hover_text("上一層").clicked() {
+            if icon_button(ui, r, "disk_up", g::BACK, 13.0, up).on_hover_text(tr!("上一層")).clicked() {
                 to = Some(self.trail.len() - 1);
             }
             let (all, _) = ui.allocate_exact_size(vec2(ui.available_width(), 28.0), Sense::hover());
@@ -1118,7 +1179,7 @@ fn treemap(ui: &Ui, node: &Node, area: Rect) -> Option<usize> {
     resp.on_hover_ui_at_pointer(|ui| {
         ui.set_max_width(480.0);
         ui.label(n.path.as_ref().map_or_else(|| n.name.clone(), |p| p.display().to_string()));
-        dim(ui, &format!("{}，{} 個檔案", format_size(n.bytes), thousands(n.files)));
+        dim(ui, &trf!("{}，{} 個檔案", format_size(n.bytes), thousands(n.files)));
     });
     clicked.then_some(i)
 }
@@ -1247,7 +1308,7 @@ impl Duplicates {
             });
         }
         if changed > 0 {
-            self.note = format!("有 {} 組檔案在掃描後變動過，已略過沒有刪除。", thousands(changed));
+            self.note = trf!("有 {} 組檔案在掃描後變動過，已略過沒有刪除。", thousands(changed));
         }
         self.groups.retain(|g| g.files.len() > 1);
         self.layout();
@@ -1265,8 +1326,8 @@ impl Duplicates {
                 self.layout();
             } else {
                 let (f, b) = (t.progress.files.load(Ordering::Relaxed), t.progress.bytes.load(Ordering::Relaxed));
-                let detail = format!("已找到 {} 個檔案，比對了 {}", thousands(f), format_size(b));
-                working(ui, &format!("正在尋找「{}」裡的重複檔案…", places::display_name(&self.root)), &detail);
+                let detail = trf!("已找到 {} 個檔案，比對了 {}", thousands(f), format_size(b));
+                working(ui, &trf!("正在尋找「{}」裡的重複檔案…", places::display_name(&self.root)), &detail);
                 return;
             }
         }
@@ -1282,7 +1343,7 @@ impl Duplicates {
             ui.colored_label(c.error, &self.note);
         }
         if self.groups.is_empty() {
-            dim(ui, "沒有內容相同的檔案。");
+            dim(ui, tr!("沒有內容相同的檔案。"));
             return;
         }
         // 確認期間不能再改勾選，否則確認的和刪除的會不一樣
@@ -1290,13 +1351,13 @@ impl Duplicates {
         let waste: u64 = self.groups.iter().map(|g| g.size * (g.files.len() as u64 - 1)).sum();
         let (n, free) = self.groups.iter().fold((0, 0), |a, g| (a.0 + g.ticked(), a.1 + g.size * g.ticked() as u64));
         ui.horizontal(|ui| {
-            let text = format!("{} 組相同的檔案，多佔了 {}", thousands(self.groups.len() as u64), format_size(waste));
+            let text = trf!("{} 組相同的檔案，多佔了 {}", thousands(self.groups.len() as u64), format_size(waste));
             ui.label(text);
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if button(ui, "全部不選", false, idle && n > 0) {
+                if button(ui, tr!("全部不選"), false, idle && n > 0) {
                     self.groups.iter_mut().flat_map(|g| &mut g.files).for_each(|f| f.1 = false);
                 }
-                if button(ui, "每組保留一個", false, idle) {
+                if button(ui, tr!("每組保留一個"), false, idle) {
                     self.groups.iter_mut().for_each(|g| g.files.iter_mut().enumerate().for_each(|(i, f)| f.1 = i > 0));
                 }
             });
@@ -1304,7 +1365,7 @@ impl Duplicates {
         ui.add_space(4.0);
         let list_h = (ui.available_height() - 48.0).max(60.0);
         let mut toggle = None;
-        Frame::NONE.fill(c.bg).corner_radius(6.0).inner_margin(Margin::same(6)).show(ui, |ui| {
+        Frame::NONE.fill(c.base).corner_radius(6.0).inner_margin(Margin::same(6)).show(ui, |ui| {
             ui.spacing_mut().item_spacing.y = 0.0;
             ScrollArea::vertical()
                 .id_salt("same_list")
@@ -1316,7 +1377,7 @@ impl Duplicates {
                         let group = &self.groups[g];
                         let Some(f) = f else {
                             let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), 28.0), Sense::hover());
-                            let text = format!("{} 個檔案，每個 {}", group.files.len(), format_size(group.size));
+                            let text = trf!("{} 個檔案，每個 {}", group.files.len(), format_size(group.size));
                             let at = pos2(r.left() + 6.0, r.center().y + 2.0);
                             ui.painter().text(at, Align2::LEFT_CENTER, text, theme::bold(12.0), c.text);
                             continue;
@@ -1338,7 +1399,7 @@ impl Duplicates {
                         let text = path.strip_prefix(&self.root).unwrap_or(path).display().to_string();
                         let color = if *on { c.text_disabled } else { c.text };
                         text_clipped(ui, link.shrink2(vec2(6.0, 0.0)), Align2::LEFT_CENTER, &text, theme::body(), color);
-                        if resp.on_hover_text(format!("在資料夾中顯示\n{}", path.display())).clicked() {
+                        if resp.on_hover_text(trf!("在資料夾中顯示\n{}", path.display())).clicked() {
                             out.push(Action::CloseTool);
                             out.push(Action::RevealInFolder(path.clone()));
                         }
@@ -1350,10 +1411,10 @@ impl Duplicates {
         }
         ui.add_space(4.0);
         ui.horizontal(|ui| {
-            if button(ui, &format!("把勾選的 {} 個檔案丟到資源回收筒", thousands(n as u64)), true, idle && n > 0) {
+            if button(ui, &trf!("把勾選的 {} 個檔案丟到資源回收筒", thousands(n as u64)), true, idle && n > 0) {
                 self.check(ui.ctx());
             }
-            dim(ui, &if !idle { "正在確認檔案沒有變動…".into() } else if n > 0 { format!("可以空出 {}", format_size(free)) } else { "每組至少會保留一個檔案".into() });
+            dim(ui, &if !idle { tr!("正在確認檔案沒有變動…").into() } else if n > 0 { trf!("可以空出 {}", format_size(free)) } else { tr!("每組至少會保留一個檔案").into() });
         });
     }
 }
@@ -1376,15 +1437,15 @@ impl Checksum {
         let (p, s) = (path.clone(), size.clone());
         let task = Task::start(ctx, move |progress| {
             if places::wsl_missing(&p) {
-                return Err("找不到這個檔案。".into());
+                return Err(tr!("找不到這個檔案。").into());
             }
             let m = std::fs::metadata(&p).map_err(|e| ops::io_message(&e))?;
             if m.is_dir() {
-                return Err("資料夾沒有雜湊值，請選取檔案。".into());
+                return Err(tr!("資料夾沒有雜湊值，請選取檔案。").into());
             }
             // 內容只在雲端，讀取會觸發下載
             if m.file_attributes() & (0x1000 | 0x4_0000 | 0x40_0000) != 0 {
-                return Err("這個檔案只存在雲端，下載後才能計算。".into());
+                return Err(tr!("這個檔案只存在雲端，下載後才能計算。").into());
             }
             s.store(m.len(), Ordering::Relaxed);
             let tick = |n| {
@@ -1415,7 +1476,7 @@ impl Checksum {
                 let part = if all > 0 { (done as f32 / all as f32).min(1.0) } else { 0.0 };
                 ui.painter().rect_filled(r.with_max_x(r.left() + r.width() * part), 3.0, c.accent);
                 ui.add_space(4.0);
-                dim(ui, &format!("正在計算… {} / {}", format_size(done), format_size(all)));
+                dim(ui, &trf!("正在計算… {} / {}", format_size(done), format_size(all)));
                 ui.ctx().request_repaint_after(Duration::from_millis(60));
                 return;
             }
@@ -1433,28 +1494,28 @@ impl Checksum {
                 let (l, _) = ui.allocate_exact_size(vec2(58.0, 32.0), Sense::hover());
                 ui.painter().text(l.left_center(), Align2::LEFT_CENTER, a.label(), theme::body(), c.text_dim);
                 let (r, _) = ui.allocate_exact_size(vec2(w - 58.0 - 8.0 - 84.0, 32.0), Sense::hover());
-                ui.painter().rect_filled(r, 4.0, c.bg);
+                ui.painter().rect_filled(r, 4.0, c.base);
                 let hit = expected.as_deref() == Some(h);
                 let color = if hit { c.accent } else { c.text };
                 text_clipped(ui, r.shrink2(vec2(8.0, 0.0)), Align2::LEFT_CENTER, h, egui::FontId::monospace(11.0), color);
-                if button(ui, if self.copied == Some(i) { "已複製" } else { "複製" }, false, true) {
+                if button(ui, if self.copied == Some(i) { tr!("已複製") } else { tr!("複製") }, false, true) {
                     self.copied = Some(i);
                     out.push(Action::CopyText(h.clone()));
                 }
             });
         }
         ui.add_space(8.0);
-        dim(ui, "與網站提供的值比對");
-        field(ui, "expected", &mut self.expected, w, 32.0, "貼上 MD5、SHA-1 或 SHA-256");
+        dim(ui, tr!("與網站提供的值比對"));
+        field(ui, "expected", &mut self.expected, w, 32.0, tr!("貼上 MD5、SHA-1 或 SHA-256"));
         if self.expected.trim().is_empty() {
             return;
         }
         ui.add_space(4.0);
         let same = expected.as_ref().map(|e| hashes.iter().any(|h| h == e));
         let (glyph, color, text) = match same {
-            Some(true) => (g::CHECK, Color32::from_rgb(0x3f, 0xb0, 0x5a), "相符，檔案內容正確。"),
-            Some(false) => (g::WARNING, c.error, "不相符！這個檔案和提供的值不一樣。"),
-            None => (g::INFO, c.text_dim, "這看起來不是 MD5、SHA-1 或 SHA-256。"),
+            Some(true) => (g::CHECK, Color32::from_rgb(0x3f, 0xb0, 0x5a), tr!("相符，檔案內容正確。")),
+            Some(false) => (g::WARNING, c.error, tr!("不相符！這個檔案和提供的值不一樣。")),
+            None => (g::INFO, c.text_dim, tr!("這看起來不是 MD5、SHA-1 或 SHA-256。")),
         };
         let (r, _) = ui.allocate_exact_size(vec2(w, 24.0), Sense::hover());
         ui.painter().text(pos2(r.left() + 9.0, r.center().y), Align2::CENTER_CENTER, glyph, theme::glyph(14.0), color);
@@ -1478,6 +1539,11 @@ fn parse_expected(s: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// 內建工具的標題固定，測試只需要指定是哪一個
+    fn card(ctx: &Context, tool: Tool, size: Vec2, out: &mut Vec<Action>, content: impl FnOnce(&mut Ui, &mut Vec<Action>)) {
+        super::card(ctx, tool.plugin().glyph(), tool.plugin().name(), size, out, content);
+    }
 
     #[test]
     fn fuzzy() {
@@ -1624,7 +1690,8 @@ mod tests {
     impl Stage {
         fn new() -> Self {
             let ctx = Context::default();
-            theme::install(&ctx, false);
+            theme::install_fonts(&ctx, None);
+        theme::apply(&ctx, &Default::default(), false);
             Stage { ctx, time: 0.0 }
         }
         /// 跑一個 frame，回傳畫出來的文字

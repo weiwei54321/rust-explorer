@@ -32,7 +32,7 @@ pub fn load(p: &Path, max: u32) -> Option<Picture> {
     }
 }
 
-unsafe fn number(r: &IWICMetadataQueryReader, name: PCWSTR) -> Option<u32> {
+pub(super) unsafe fn number(r: &IWICMetadataQueryReader, name: PCWSTR) -> Option<u32> {
     unsafe {
         let mut v = PROPVARIANT::default();
         r.GetMetadataByName(name, &mut v).ok()?;
@@ -62,7 +62,7 @@ unsafe fn decode(p: &Path, max: u32) -> Result<Picture> {
     }
 }
 
-unsafe fn pixels(wic: &IWICImagingFactory, src: &IWICBitmapSource, max: u32) -> Result<ColorImage> {
+pub(super) unsafe fn pixels(wic: &IWICImagingFactory, src: &IWICBitmapSource, max: u32) -> Result<ColorImage> {
     unsafe {
         let (mut w, mut h) = (0, 0);
         src.GetSize(&mut w, &mut h)?;
@@ -91,7 +91,7 @@ unsafe fn pixels(wic: &IWICImagingFactory, src: &IWICBitmapSource, max: u32) -> 
 }
 
 /// 依 EXIF 方向轉正。
-fn turned(img: ColorImage, turn: u32) -> ColorImage {
+pub(super) fn turned(img: ColorImage, turn: u32) -> ColorImage {
     if !(2..=8).contains(&turn) {
         return img;
     }

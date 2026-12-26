@@ -209,7 +209,7 @@ impl Preview {
                 return;
             }
             // 載入的執行緒當掉了
-            Err(_) => Loaded { meta: None, data: Data::Message("無法預覽這個檔案。".into()) },
+            Err(_) => Loaded { meta: None, data: Data::Message(tr!("無法預覽這個檔案。").into()) },
         };
         self.loading = None;
         self.serial += 1;
@@ -225,13 +225,13 @@ impl Preview {
                 kind,
                 seeking: None,
             },
-            None => Body::Message("無法預覽這個檔案。".into()),
+            None => Body::Message(tr!("無法預覽這個檔案。").into()),
         };
         match data {
             Data::Picture(p) => {
                 let size = vec2(p.size.0 as f32, p.size.1 as f32);
                 let mut frames: Vec<_> = p.frames.into_iter().map(|(i, s)| (Arc::new(i), s)).collect();
-                let Some(first) = frames.first() else { return Body::Message("這張圖片沒有內容。".into()) };
+                let Some(first) = frames.first() else { return Body::Message(tr!("這張圖片沒有內容。").into()) };
                 let tex = ctx.load_texture("preview", first.0.clone(), texture_options());
                 let next = ctx.input(|i| i.time) + first.1;
                 if frames.len() == 1 {
@@ -257,10 +257,10 @@ impl Preview {
         let mut v = vec![];
         match &self.body {
             Body::Picture(i) => v.push(format!("{} x {}", i.size.x, i.size.y)),
-            Body::Text(t) if t.cut => v.push("只顯示開頭 2 MB".into()),
-            Body::Text(t) => v.push(format!("{} 行", t.lines.len())),
-            Body::Table(t) => v.push(format!("{} 列、{} 欄{}", t.rows.len(), t.widths.len(), if t.cut { "（未完整顯示）" } else { "" })),
-            Body::Archive(r) => v.push(format!("{} 個項目", r.len())),
+            Body::Text(t) if t.cut => v.push(tr!("只顯示開頭 2 MB").into()),
+            Body::Text(t) => v.push(trf!("{} 行", t.lines.len())),
+            Body::Table(t) => v.push(trf!("{} 列、{} 欄{}", t.rows.len(), t.widths.len(), if t.cut { tr!("（未完整顯示）") } else { "" })),
+            Body::Archive(r) => v.push(trf!("{} 個項目", r.len())),
             _ => {}
         }
         if let Some(m) = self.meta.as_ref().filter(|m| !m.is_dir) {
@@ -309,7 +309,7 @@ fn target(st: &AppState) -> Option<PathBuf> {
 fn load(path: &Path, max: u32) -> Loaded {
     let fail = |m: &str| Loaded { meta: None, data: Data::Message(m.into()) };
     if places::wsl_missing(path) {
-        return fail("無法讀取這個 WSL 位置。");
+        return fail(tr!("無法讀取這個 WSL 位置。"));
     }
     let mut file = path.to_path_buf();
     if let Some(zip) = zipfs::inside(path) {
@@ -333,15 +333,15 @@ fn load(path: &Path, max: u32) -> Loaded {
         }
         if folder {
             let meta =
-                Meta { file, is_dir: true, size: 0, modified: None, created: None, type_name: "檔案資料夾".into() };
+                Meta { file, is_dir: true, size: 0, modified: None, created: None, type_name: tr!("檔案資料夾").into() };
             return Loaded { meta: Some(meta), data: Data::Folder(Some(t)) };
         }
         if own.unwrap_or(0) > ZIP_LIMIT {
-            return fail("這個檔案太大，請先解壓縮再開啟。");
+            return fail(tr!("這個檔案太大，請先解壓縮再開啟。"));
         }
         match zipfs::extract_to_temp(&zip, &[path.to_path_buf()], true) {
             Ok(v) if !v.is_empty() => file = v[0].clone(),
-            Ok(_) => return fail("壓縮檔裡已經沒有這個項目。"),
+            Ok(_) => return fail(tr!("壓縮檔裡已經沒有這個項目。")),
             Err(m) => return fail(&m),
         }
     }
@@ -355,15 +355,15 @@ fn load(path: &Path, max: u32) -> Loaded {
         size: m.len(),
         modified: m.modified().ok(),
         created: m.created().ok(),
-        type_name: if is_dir { "檔案資料夾".into() } else { details_pane::type_name(&file) },
+        type_name: if is_dir { tr!("檔案資料夾").into() } else { details_pane::type_name(&file) },
         file,
     };
     let data = if is_dir {
         Data::Folder(None)
     } else if details_pane::is_cloud_only(m.file_attributes()) {
-        Data::Card(Some("這個檔案只存在雲端，下載後才能預覽內容。".into()))
+        Data::Card(Some(tr!("這個檔案只存在雲端，下載後才能預覽內容。").into()))
     } else if meta.size == 0 {
-        Data::Card(Some("這是空白檔案。".into()))
+        Data::Card(Some(tr!("這是空白檔案。").into()))
     } else {
         content(&meta, max)
     };
@@ -387,10 +387,10 @@ fn content(meta: &Meta, max: u32) -> Data {
         return match picture::load(p, max) {
             // PNG 只剩開頭時不會報錯，解出來是一片透明
             Some(i) if i.frames.iter().all(|(f, _)| f.pixels().iter().all(|c| c.a() == 0)) => {
-                Data::Card(Some("這張圖片沒有可以顯示的內容，可能是全透明的，或檔案已損毀。".into()))
+                Data::Card(Some(tr!("這張圖片沒有可以顯示的內容，可能是全透明的，或檔案已損毀。").into()))
             }
             Some(i) => Data::Picture(i),
-            None => Data::Card(Some("無法解開這張圖片。檔案可能已損毀，或系統沒有安裝對應的解碼器。".into())),
+            None => Data::Card(Some(tr!("無法解開這張圖片。檔案可能已損毀，或系統沒有安裝對應的解碼器。").into())),
         };
     }
     if MEDIA.contains(&e) {
@@ -407,7 +407,7 @@ fn content(meta: &Meta, max: u32) -> Data {
         return if viewer::from_internet(p) { Data::Internet } else { Data::Document };
     }
     let Ok(f) = std::fs::OpenOptions::new().read(true).custom_flags(0x0010_0000).open(p) else {
-        return Data::Card(Some("無法讀取這個檔案。它可能正由另一個程式使用中，或您沒有存取權限。".into()));
+        return Data::Card(Some(tr!("無法讀取這個檔案。它可能正由另一個程式使用中，或您沒有存取權限。").into()));
     };
     let mut bytes = Vec::new();
     // 不認得的類型先看開頭，不必為了二進位檔讀完 2 MB
@@ -420,7 +420,7 @@ fn content(meta: &Meta, max: u32) -> Data {
         }
     }
     if f.read_to_end(&mut bytes).is_err() {
-        return Data::Card(Some("讀取這個檔案時發生錯誤。".into()));
+        return Data::Card(Some(tr!("讀取這個檔案時發生錯誤。").into()));
     }
     let cut = meta.size > bytes.len() as u64;
     let Some(text) = details_pane::decode_text(&bytes, cut) else { return Data::Card(None) };
@@ -1105,14 +1105,14 @@ fn title_bar(ui: &mut Ui, r: Rect, p: &mut Preview, st: &mut AppState, out: &mut
         x -= 34.0;
         glyph_button(ui, b, glyph, size, tip).clicked()
     };
-    if button(g::CLOSE, 10.0, "關閉 (空白鍵)") {
+    if button(g::CLOSE, 10.0, tr!("關閉 (空白鍵)")) {
         out.push(Action::ClosePreview);
     }
-    let (glyph, tip) = if p.full { (g::UNFULL, "還原大小 (F11)") } else { (g::FULL, "放大 (F11)") };
+    let (glyph, tip) = if p.full { (g::UNFULL, tr!("還原大小 (F11)")) } else { (g::FULL, tr!("放大 (F11)")) };
     if button(glyph, 13.0, tip) {
         p.full = !p.full;
     }
-    if button(g::OPEN, 14.0, "開啟 (Enter)") {
+    if button(g::OPEN, 14.0, tr!("開啟 (Enter)")) {
         out.push(Action::Open(vec![p.path.clone()]));
         out.push(Action::ClosePreview);
     }
@@ -1156,7 +1156,7 @@ fn content_ui(ui: &mut Ui, r: Rect, p: &mut Preview, st: &mut AppState) {
     match &mut p.body {
         Body::Empty => {
             if p.loading.as_ref().is_some_and(|l| l.1.elapsed() > PATIENCE) {
-                message(ui, r, "正在載入…");
+                message(ui, r, tr!("正在載入…"));
             }
         }
         Body::Picture(i) => image_ui(ui, r, i),
@@ -1169,26 +1169,26 @@ fn content_ui(ui: &mut Ui, r: Rect, p: &mut Preview, st: &mut AppState) {
             let unknown = t.is_none() && !scan::allowed(&p.path);
             let lines = match total {
                 Some(t) => vec![
-                    ("大小".to_owned(), format_size(t.bytes)),
-                    ("包含".to_owned(), format!("{} 個檔案，{} 個資料夾", t.files, t.dirs)),
+                    (tr!("大小").to_owned(), format_size(t.bytes)),
+                    (tr!("包含").to_owned(), trf!("{} 個檔案，{} 個資料夾", t.files, t.dirs)),
                 ],
                 None if unknown => vec![],
-                None => vec![("大小".to_owned(), "正在計算…".to_owned())],
+                None => vec![(tr!("大小").to_owned(), tr!("正在計算…").to_owned())],
             };
             card(ui, r, &p.path, p.meta.as_ref(), lines, None, st);
         }
         Body::Card(note) => {
-            let lines = p.meta.as_ref().map(|m| ("大小".to_owned(), format_size(m.size))).into_iter().collect();
+            let lines = p.meta.as_ref().map(|m| (tr!("大小").to_owned(), format_size(m.size))).into_iter().collect();
             card(ui, r, &p.path, p.meta.as_ref(), lines, note.as_deref(), st);
         }
         Body::Internet => {
-            message(ui, r.translate(vec2(0.0, -24.0)), "這份文件來自網際網路，為了安全不會自動預覽。\n如果您信任來源，可以按下面的按鈕繼續。");
+            message(ui, r.translate(vec2(0.0, -24.0)), tr!("這份文件來自網際網路，為了安全不會自動預覽。\n如果您信任來源，可以按下面的按鈕繼續。"));
             let b = Rect::from_center_size(pos2(r.center().x, r.center().y + 44.0), vec2(112.0, 32.0));
             let resp = ui.interact(b, ui.scope_id().with("allow"), Sense::click());
             let fill = if resp.hovered() { theme::c().pill_hover } else { theme::c().pill };
             ui.painter().rect_filled(b, 4.0, fill);
             ui.painter().rect_stroke(b, 4.0, Stroke::new(1.0, theme::c().line), StrokeKind::Inside);
-            ui.painter().text(b.center(), Align2::CENTER_CENTER, "仍要預覽", theme::body(), theme::c().text);
+            ui.painter().text(b.center(), Align2::CENTER_CENTER, tr!("仍要預覽"), theme::body(), theme::c().text);
             if resp.clicked() {
                 turn_into = Some(Data::Document);
             }
@@ -1197,8 +1197,8 @@ fn content_ui(ui: &mut Ui, r: Rect, p: &mut Preview, st: &mut AppState) {
         Body::Native { viewer, kind, seeking } => {
             if viewer.status().phase == Phase::Failed {
                 turn_into = Some(Data::Card(Some(match kind {
-                    Kind::Media => "無法播放這個檔案。系統可能沒有安裝對應的解碼器。".into(),
-                    Kind::Document => "無法預覽這份文件，請直接開啟。".into(),
+                    Kind::Media => tr!("無法播放這個檔案。系統可能沒有安裝對應的解碼器。").into(),
+                    Kind::Document => tr!("無法預覽這份文件，請直接開啟。").into(),
                 })));
             } else {
                 native_ui(ui, r, viewer, *kind, seeking, &p.path, st);
@@ -1239,10 +1239,10 @@ fn card(
 
     let mut all: Vec<(String, String)> = vec![];
     if let Some(m) = meta {
-        all.push(("類型".into(), m.type_name.clone()));
+        all.push((tr!("類型").into(), m.type_name.clone()));
         all.extend(lines);
-        all.extend(m.modified.map(|t| ("修改日期".into(), format_date(t))));
-        all.extend(m.created.map(|t| ("建立日期".into(), format_date(t))));
+        all.extend(m.modified.map(|t| (tr!("修改日期").into(), format_date(t))));
+        all.extend(m.created.map(|t| (tr!("建立日期").into(), format_date(t))));
     }
     let x = icon.right() + 24.0;
     let w = (r.right() - 20.0 - x).max(60.0);
@@ -1434,7 +1434,7 @@ fn table_ui(ui: &mut Ui, r: Rect, t: &Table, size: &mut f32, s: &mut Scroll) {
     let row_h = (*size * 1.9).round();
     let widths: Vec<f32> = t.widths.iter().map(|&w| w as f32 * cw + 20.0).collect();
     let Some((head, rest)) = t.rows.split_first() else {
-        message(ui, r, "這個表格沒有內容。");
+        message(ui, r, tr!("這個表格沒有內容。"));
         return;
     };
     scrolled(ui, r, true, s, |ui, view| {
@@ -1468,7 +1468,7 @@ fn table_ui(ui: &mut Ui, r: Rect, t: &Table, size: &mut f32, s: &mut Scroll) {
 
 fn archive_ui(ui: &mut Ui, r: Rect, v: &[Row], st: &mut AppState, s: &mut Scroll) {
     if v.is_empty() {
-        message(ui, r, "這個壓縮檔是空的。");
+        message(ui, r, tr!("這個壓縮檔是空的。"));
         return;
     }
     const ROW_H: f32 = 26.0;
@@ -1625,7 +1625,7 @@ fn native_ui(ui: &mut Ui, r: Rect, v: &mut Viewer, kind: Kind, seeking: &mut Opt
     v.place((show && place[2] > 0 && place[3] > 0).then_some(place));
 
     if s.phase == Phase::Loading {
-        message(ui, area, "正在載入…");
+        message(ui, area, tr!("正在載入…"));
     } else if media && !s.video {
         let side = (area.height() - 40.0).clamp(48.0, 160.0);
         let at = Rect::from_center_size(area.center(), Vec2::splat(side));
@@ -1640,7 +1640,7 @@ fn native_ui(ui: &mut Ui, r: Rect, v: &mut Viewer, kind: Kind, seeking: &mut Opt
 fn controls(ui: &mut Ui, r: Rect, v: &Viewer, s: viewer::Status, seeking: &mut Option<f64>, st: &mut AppState) {
     let cy = r.center().y;
     let b = Rect::from_center_size(pos2(r.left() + 26.0, cy), Vec2::splat(34.0));
-    let (glyph, tip) = if s.playing { (g::PAUSE, "暫停") } else { (g::PLAY, "播放") };
+    let (glyph, tip) = if s.playing { (g::PAUSE, tr!("暫停")) } else { (g::PLAY, tr!("播放")) };
     if glyph_button(ui, b, glyph, 16.0, tip).clicked() {
         v.play(!s.playing);
     }
@@ -1652,7 +1652,7 @@ fn controls(ui: &mut Ui, r: Rect, v: &Viewer, s: viewer::Status, seeking: &mut O
         st.settings.volume = (x * 100.0).round() / 100.0;
         v.volume(st.settings.volume);
     }
-    resp.on_hover_text(format!("音量 {:.0}%", st.settings.volume * 100.0));
+    resp.on_hover_text(trf!("音量 {}%", format!("{:.0}", st.settings.volume * 100.0)));
 
     let now = seeking.unwrap_or(s.at);
     let time = format!("{} / {}", clock(now), clock(s.length));
@@ -1838,7 +1838,8 @@ mod tests {
         std::fs::remove_dir_all(&dir).unwrap();
 
         let ctx = Context::default();
-        theme::install(&ctx, false);
+        theme::install_fonts(&ctx, None);
+        theme::apply(&ctx, &Default::default(), false);
         let tex = ctx.load_texture("t", pic.frames[0].0.clone(), texture_options());
         let frames = pic.frames.into_iter().map(|(i, s)| (Arc::new(i), s)).collect();
         let mut image = Image { tex, size: vec2(2.0, 1.0), frames, now: 0, next: 0.0, zoom: None, pan: Vec2::ZERO };

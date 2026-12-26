@@ -5,8 +5,11 @@ use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
+use crate::addon_host::{Host, Start};
+use crate::addons::{Consent, Opt};
 use crate::plugins::{Plugin, Tool};
-use crate::backend::{icons::IconCache, listing::Loader, ops::Ops, places::Places};
+use crate::script::{Place, Plan, Value};
+use crate::backend::{dialog::Pick, icons::IconCache, listing::Loader, ops::Ops, places::Places};
 use crate::settings::Settings;
 
 // ───────────── 位置 ─────────────
@@ -29,10 +32,10 @@ pub enum Location {
 impl Location {
     pub fn title(&self) -> String {
         match self {
-            Location::Home => "常用".into(),
-            Location::Gallery => "圖庫".into(),
-            Location::ThisPc => "本機".into(),
-            Location::Network => "網路".into(),
+            Location::Home => tr!("常用").into(),
+            Location::Gallery => tr!("圖庫").into(),
+            Location::ThisPc => tr!("本機").into(),
+            Location::Network => tr!("網路").into(),
             Location::Path(p) => crate::backend::places::display_name(p),
             Location::Zip { file, inner } => {
                 inner.file_name().or(file.file_name()).unwrap_or_default().to_string_lossy().into_owned()
@@ -218,14 +221,14 @@ impl ViewMode {
     ];
     pub fn label(self) -> &'static str {
         match self {
-            ViewMode::ExtraLarge => "超大圖示",
-            ViewMode::Large => "大圖示",
-            ViewMode::Medium => "中圖示",
-            ViewMode::Small => "小圖示",
-            ViewMode::List => "清單",
-            ViewMode::Details => "詳細資料",
-            ViewMode::Tiles => "並排",
-            ViewMode::Content => "內容",
+            ViewMode::ExtraLarge => tr!("超大圖示"),
+            ViewMode::Large => tr!("大圖示"),
+            ViewMode::Medium => tr!("中圖示"),
+            ViewMode::Small => tr!("小圖示"),
+            ViewMode::List => tr!("清單"),
+            ViewMode::Details => tr!("詳細資料"),
+            ViewMode::Tiles => tr!("並排"),
+            ViewMode::Content => tr!("內容##檢視"),
         }
     }
     /// 圖示邊長（點）
@@ -254,11 +257,11 @@ impl SortKey {
         [SortKey::Name, SortKey::Modified, SortKey::Type, SortKey::Size, SortKey::Created];
     pub fn label(self) -> &'static str {
         match self {
-            SortKey::Name => "名稱",
-            SortKey::Modified => "修改日期",
-            SortKey::Type => "類型",
-            SortKey::Size => "大小",
-            SortKey::Created => "建立日期",
+            SortKey::Name => tr!("名稱"),
+            SortKey::Modified => tr!("修改日期"),
+            SortKey::Type => tr!("類型"),
+            SortKey::Size => tr!("大小"),
+            SortKey::Created => tr!("建立日期"),
         }
     }
 }
@@ -290,15 +293,15 @@ impl FileCategory {
     ];
     pub fn label(self) -> &'static str {
         match self {
-            FileCategory::Folder => "資料夾",
-            FileCategory::Document => "文件",
-            FileCategory::Image => "圖片",
-            FileCategory::Video => "影片",
-            FileCategory::Audio => "音樂",
-            FileCategory::Archive => "壓縮檔",
-            FileCategory::Code => "程式碼",
-            FileCategory::Program => "應用程式",
-            FileCategory::Other => "其他",
+            FileCategory::Folder => tr!("資料夾"),
+            FileCategory::Document => tr!("文件"),
+            FileCategory::Image => tr!("圖片"),
+            FileCategory::Video => tr!("影片"),
+            FileCategory::Audio => tr!("音樂"),
+            FileCategory::Archive => tr!("壓縮檔"),
+            FileCategory::Code => tr!("程式碼"),
+            FileCategory::Program => tr!("應用程式"),
+            FileCategory::Other => tr!("其他"),
         }
     }
 }
@@ -377,7 +380,7 @@ pub struct Tab {
 impl Tab {
     pub fn title(&self) -> String {
         match &self.search_active {
-            Some(q) => format!("{q} - 搜尋結果"),
+            Some(q) => trf!("{} - 搜尋結果", q),
             None => self.location.title(),
         }
     }
@@ -511,6 +514,40 @@ pub enum Action {
     Recycle(Vec<PathBuf>),
     /// 把文字放到剪貼簿
     CopyText(String),
+    // 設定
+    OpenSettings,
+    Update(crate::backend::update::Ask),
+    /// 開系統的檔案對話框，選好後變成 `Picked`
+    Pick(Pick),
+    Picked(Pick, PathBuf),
+    /// 設定與插件所在的資料夾
+    OpenDataFolder,
+    // 自訂插件（字串是它的檔名，不含副檔名）
+    AddonInfo(String),
+    /// 開啟前先顯示警告；關閉則直接生效
+    AddonToggle(String),
+    /// 使用者看完檢查結果後同意了
+    AddonAccept(Box<Consent>),
+    AddonRemove(String),
+    AddonRun(String),
+    /// 執行插件排好的動作
+    AddonDo(Box<Plan>),
+    /// 插件自己加的按鈕（插件, 函式）
+    AddonButton(String, String),
+    /// 使用者按了插件面板裡的元件（插件, 位置, 函式, 傳給它的值）
+    AddonWidget(String, Place, String, Value),
+    /// 同意這次可以讀檔案並連網
+    AddonStart(Box<Start>),
+    /// 等待確認的事；false = 不做了
+    AddonPending(u64, bool),
+    AddonSet(String, Opt, bool),
+    /// 空白 = 不用快速鍵
+    AddonHotkey(String, String),
+    AddonClosePanel(String, Place),
+    /// 復原插件改過的外觀
+    AddonResetLook(String),
+    /// 清除插件記住的資料
+    AddonClearData(String),
 }
 
 // ───────────── 全域狀態 ─────────────
@@ -549,6 +586,10 @@ pub struct AppState {
     /// 暫存籃
     pub shelf: Vec<PathBuf>,
     pub sizes: crate::backend::scan::Sizes,
+    pub addons: crate::addons::Addons,
+    pub host: Host,
+    pub backdrop: crate::ui::backdrop::Backdrop,
+    pub update: crate::backend::update::Updater,
 }
 
 impl AppState {

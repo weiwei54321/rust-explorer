@@ -44,13 +44,12 @@ fn repaint() {
 // ───────────── 樣式 ─────────────
 
 /// 安裝視窗程序。每個行程只有一個主視窗。
-pub fn install(h: isize, ctx: &Context, light: bool) {
+pub fn install(h: isize, ctx: &Context) {
     let _ = CTX.set(ctx.clone());
     if h != 0 {
         unsafe { _ = SetWindowSubclass(hwnd(h), Some(frame_proc), 1, 0) };
         set_icon(hwnd(h));
     }
-    style(h, light);
 }
 
 /// 執行檔裡的圖示（build.rs 嵌入，編號 1）；工作列與 Alt+Tab 用大的，其他地方用小的。
@@ -68,18 +67,19 @@ fn set_icon(h: HWND) {
 }
 
 /// Win11 圓角、邊框與選單顏色；切換主題時重新呼叫。
-pub fn style(h: isize, light: bool) {
+pub fn style(h: isize, light: bool, caption: [u8; 3], border: [u8; 3]) {
     use windows::Win32::Graphics::Dwm::*;
     menu_theme(light);
     if h == 0 {
         return;
     }
+    let bgr = |[r, g, b]: [u8; 3]| u32::from_le_bytes([r, g, b, 0]);
     // COLORREF 是 0x00BBGGRR；標題列顏色用在無邊框視窗頂端那 1px 的非工作區
     let attrs = [
         (DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND.0 as u32),
         (DWMWA_USE_IMMERSIVE_DARK_MODE, u32::from(!light)),
-        (DWMWA_BORDER_COLOR, if light { 0x00c4_c0bd } else { 0x003a_3a3a }),
-        (DWMWA_CAPTION_COLOR, if light { 0x00ed_e9e6 } else { 0x0020_2020 }),
+        (DWMWA_BORDER_COLOR, bgr(border)),
+        (DWMWA_CAPTION_COLOR, bgr(caption)),
     ];
     for (a, v) in attrs {
         // Windows 10 不支援其中幾項，忽略即可

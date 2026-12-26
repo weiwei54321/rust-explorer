@@ -68,7 +68,7 @@ pub fn file(
     limit: u64,
     mut tick: impl FnMut(u64) -> bool,
 ) -> Result<Vec<Vec<u8>>, String> {
-    let fail = || "無法計算雜湊值".to_owned();
+    let fail = || tr!("無法計算雜湊值").to_owned();
     let mut hs = algorithms.iter().map(|&a| Hasher::new(a)).collect::<Option<Vec<_>>>().ok_or_else(fail)?;
     let mut f = File::open(p).map_err(|e| super::ops::io_message(&e))?.take(limit);
     let mut buf = vec![0u8; 1 << 20];
@@ -81,7 +81,7 @@ pub fn file(
             return Err(fail());
         }
         if !tick(n as u64) {
-            return Err("已取消".into());
+            return Err(tr!("已取消").into());
         }
     }
     hs.into_iter().map(Hasher::finish).collect::<Option<Vec<_>>>().ok_or_else(fail)

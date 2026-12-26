@@ -10,6 +10,7 @@ use eframe::egui::{
 
 use super::chrome::menu::{self, Item};
 use super::chrome::pic::Pic;
+use super::tools::text_width;
 use super::{paint_icon, text_clipped};
 use crate::backend::places::network_drive;
 use crate::backend::zipfs;
@@ -67,7 +68,7 @@ pub fn show(ui: &mut Ui, st: &mut AppState, out: &mut Vec<Action>) -> Rect {
         .exact_size(width)
         .resizable(false)
         .show_separator_line(false)
-        .frame(Frame::NONE.fill(theme::c().bg))
+        .frame(Frame::NONE.fill(theme::c().sidebar))
         .show(ui, |ui| tree(ui, st, out));
 
     let edge = avail.left() + width;
@@ -163,25 +164,26 @@ fn selected_row(rows: &[Row], cur: &Location, last: Option<&(Section, Location)>
 fn tree(ui: &mut Ui, st: &mut AppState, out: &mut Vec<Action>) {
     let sid = Id::unique("sidebar_state");
     let mut s: State = ui.data(|d| d.get_temp(sid)).unwrap_or_default();
+    let row_h = ROW_H + st.settings.density.extra();
     let rows = flatten(st, &s.open);
     let selected = selected_row(&rows, &st.tab().location, s.last.as_ref());
     ui.spacing_mut().item_spacing = vec2(0.0, 0.0);
     egui::ScrollArea::vertical().auto_shrink(false).show_viewport(ui, |ui, view| {
-        let height = TOP_PAD * 2.0 + rows.len() as f32 * ROW_H;
+        let height = TOP_PAD * 2.0 + rows.len() as f32 * row_h;
         ui.set_height(height);
         let area = ui.max_rect();
-        let from = ((view.top() - TOP_PAD) / ROW_H).floor().max(0.0) as usize;
-        let to = (((view.bottom() - TOP_PAD) / ROW_H).ceil().max(0.0) as usize).min(rows.len());
+        let from = ((view.top() - TOP_PAD) / row_h).floor().max(0.0) as usize;
+        let to = (((view.bottom() - TOP_PAD) / row_h).ceil().max(0.0) as usize).min(rows.len());
         for i in from..to {
-            let top = area.top() + TOP_PAD + i as f32 * ROW_H;
-            let r = Rect::from_min_size(pos2(area.left(), top), vec2(area.width(), ROW_H));
+            let top = area.top() + TOP_PAD + i as f32 * row_h;
+            let r = Rect::from_min_size(pos2(area.left(), top), vec2(area.width(), row_h));
             match &rows[i] {
                 Row::Rule => {
-                    ui.painter().hline((r.left() + 10.0)..=(r.right() - 10.0), r.top() + 16.5, Stroke::new(1.0, theme::c().sidebar_rule));
+                    ui.painter().hline((r.left() + 10.0)..=(r.right() - 10.0), r.center().y + 0.5, Stroke::new(1.0, theme::c().sidebar_rule));
                 }
                 Row::Loading { depth } => {
                     let r = r.with_min_x(r.left() + 55.0 + *depth as f32 * INDENT);
-                    text_clipped(ui, r, Align2::LEFT_CENTER, "載入中…", theme::body(), theme::c().text_disabled);
+                    text_clipped(ui, r, Align2::LEFT_CENTER, tr!("載入中…"), theme::body(), theme::c().text_disabled);
                 }
                 Row::Node(n) => node_row(ui, r, n, selected == Some(i), st, &mut s, out),
             }
@@ -213,7 +215,7 @@ fn node_row(
     let cy = r.center().y;
     let mut toggle = false;
     if let Some(open) = n.expanded {
-        let hit = Rect::from_center_size(pos2(x + 16.5, cy), vec2(22.0, ROW_H));
+        let hit = Rect::from_center_size(pos2(x + 16.5, cy), vec2(22.0, r.height()));
         let c = ui.interact(hit, id.with("chevron"), Sense::click());
         let color = if c.hovered() { theme::c().text } else { theme::gray(0xd9) };
         let at = pos2(x + 16.5, cy);
@@ -222,7 +224,7 @@ fn node_row(
         toggle = c.clicked() || resp.double_clicked();
     }
 
-    let icon = Rect::from_min_size(pos2(x + 34.0, r.top() + 8.0), vec2(16.0, 16.0));
+    let icon = Rect::from_min_size(pos2(x + 34.0, cy - 8.0), vec2(16.0, 16.0));
     let key = n.loc.icon();
     let px = (16.0 * ui.pixels_per_point()).round() as u32;
     let fallback = match (&key, &n.loc) {
@@ -246,6 +248,8 @@ fn node_row(
     }
     let text = Rect::from_min_max(pos2(x + 55.0, r.top() - 1.0), pos2(right.max(x + 55.0), r.bottom() - 1.0));
     text_clipped(ui, text, Align2::LEFT_CENTER, &n.name, theme::body(), theme::c().text);
+    // 名稱放不下時，停留才看得到全名
+    let resp = if resp.hovered() && text_width(ui, &n.name) > text.width() { resp.on_hover_text(&n.name) } else { resp };
 
     if let Some(p) = n.loc.path() {
         drop_target(ui, &resp, p, out);
@@ -280,42 +284,42 @@ fn row_menu(resp: &Response, n: &Node, st: &AppState, s: &mut State, out: &mut V
             }
             hit
         };
-        if row(ui, Pic::Glyph(g::FOLDER_OPEN), "開啟") {
+        if row(ui, Pic::Glyph(g::FOLDER_OPEN), tr!("開啟")) {
             s.last = Some((n.section, n.loc.clone()));
             out.push(Action::Navigate(n.loc.clone()));
         }
-        if row(ui, Pic::Glyph(g::NEW_WINDOW), "在新分頁中開啟") {
+        if row(ui, Pic::Glyph(g::NEW_WINDOW), tr!("在新分頁中開啟")) {
             out.push(Action::NewTab(Some(n.loc.clone())));
         }
         if let Some(open) = n.expanded {
-            toggle = row(ui, Pic::None, if open { "摺疊" } else { "展開" });
+            toggle = row(ui, Pic::None, if open { tr!("摺疊") } else { tr!("展開") });
         }
         if matches!(n.loc, Location::ThisPc | Location::Network) {
             menu::separator(ui);
-            if row(ui, Pic::Glyph(g::MAP_DRIVE), "連線網路磁碟機…") {
+            if row(ui, Pic::Glyph(g::MAP_DRIVE), tr!("連線網路磁碟機…")) {
                 out.push(Action::ConnectDrive(None));
             }
-            if row(ui, Pic::Glyph(g::UNMAP_DRIVE), "中斷網路磁碟機連線…") {
+            if row(ui, Pic::Glyph(g::UNMAP_DRIVE), tr!("中斷網路磁碟機連線…")) {
                 out.push(Action::DisconnectDrive(None));
             }
         }
         if let Some(p) = n.loc.path() {
             if let Some(c) = network_drive(p).filter(|_| p.parent().is_none()) {
                 menu::separator(ui);
-                if row(ui, Pic::Glyph(g::UNMAP_DRIVE), "中斷連線") {
+                if row(ui, Pic::Glyph(g::UNMAP_DRIVE), tr!("中斷連線")) {
                     out.push(Action::DisconnectDrive(Some(c)));
                 }
             }
             menu::separator(ui);
             if st.places.is_pinned(p) {
-                if row(ui, Pic::Glyph(g::UNPIN), "從快速存取取消釘選") {
+                if row(ui, Pic::Glyph(g::UNPIN), tr!("從快速存取取消釘選")) {
                     out.push(Action::Unpin(p.to_path_buf()));
                 }
-            } else if row(ui, Pic::Glyph(g::PIN), "釘選到快速存取") {
+            } else if row(ui, Pic::Glyph(g::PIN), tr!("釘選到快速存取")) {
                 out.push(Action::Pin(p.to_path_buf()));
             }
             menu::separator(ui);
-            if row(ui, Pic::Glyph(g::PROPERTIES), "內容") {
+            if row(ui, Pic::Glyph(g::PROPERTIES), tr!("內容")) {
                 out.push(Action::Properties(vec![p.to_path_buf()]));
             }
         }

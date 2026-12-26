@@ -1,0 +1,875 @@
+插件沒有說明它會自動執行，已經擋下	The plugin didn't declare that it runs automatically, so it was blocked
+插件的內容剛才改變了，請再執行一次	The plugin's contents just changed. Run it again
+插件執行時發生未預期的錯誤	Something unexpected went wrong while running the plugin
+「{}」還在執行。	“{}” is still running.
+這個插件不能用在這裡。請到一般資料夾，或先選取檔案。	This plugin can't be used here. Go to a regular folder or select files first.
+上次執行它的時候，程式意外結束了	The app closed unexpectedly the last time this plugin ran
+「{}」已經自動關閉：{}	“{}” was turned off automatically: {}
+自動執行連續失敗 {} 次。{}	Automatic runs failed {} times in a row. {}
+短時間內自動更動檔案太多次，可能是自己觸發了自己	It changed files automatically too many times in a short period. It may be triggering itself
+讀取檔案	Read files
+看得到目前資料夾與選取項目裡的檔名、大小和內容	Can see names, sizes and contents in the current folder and selected items
+更動檔案	Change files
+改名、複製、移動、新增資料夾和檔案；不能覆蓋現有檔案，都可以復原	Rename, copy, move, and create folders and files; can't overwrite existing files, and everything can be undone
+寫入剪貼簿	Write to clipboard
+會取代你剪貼簿裡的文字	Replaces the text on your clipboard
+刪除檔案	Delete files
+把檔案丟到資源回收筒；每次都會先問你	Moves files to the Recycle Bin; you're asked every time
+開啟網址	Open web pages
+用瀏覽器開啟網頁；每次都會先讓你看網址	Open web pages in the browser; you'll see the address first every time
+執行程式	Run programs
+啟動電腦上的程式，之後做什麼就不受這裡限制；每次都會先問你	Starts programs on your PC. What they do after that is not limited here; you're asked every time
+取代現有檔案	Replace existing files
+用新內容取代已經有的檔案，舊的會先放進資源回收筒；每次都會先問你	Replace existing files with new contents. The old ones go to the Recycle Bin first; you'll be asked every time
+連上網路	Connect to the internet
+自己連到檔頭寫明的網站收送資料；連不到其他網站，也連不到你的區域網路	Sends and receives data by itself with the websites listed in its header; can't reach other websites or your local network
+加入按鈕與面板	Add buttons and panels
+在工具列、狀態列、右鍵選單加按鈕，或開面板和小視窗；都會標明是哪個插件	Add buttons to the toolbar, status bar and right-click menu, or open panels and small windows; each shows which plugin it belongs to
+改變外觀	Change the appearance
+暫時改變顏色與背景，不會動到你自己的外觀設定，隨時可以還原	Temporarily change colors and background. Your own appearance settings aren't touched, and you can restore them at any time
+自動執行	Run automatically
+不必你按，遇到檔頭寫明的時機就會自己執行	Runs by itself at the times listed in its header, without you pressing anything
+程式啟動時	When the app starts
+開啟資料夾時	When a folder is opened
+目前的資料夾出現新檔案時	When new files appear in the current folder
+選取的項目改變時	When the selection changes
+每 {} 分鐘	Interval in minutes: {}
+要求了不認得的權限「{}」	Asks for an unknown permission: “{}”
+第 {} 行的網域「{}」不能使用	The domain on line {}, “{}”, can't be used
+第 {} 行的按鈕寫法不對	The button on line {} isn't written correctly
+第 {} 行的自動執行時機「{}」看不懂	Can't understand the automatic run time on line {}, “{}”
+檔頭沒有寫名稱（// @name）	The header has no name (// @name)
+檔頭沒有說明用途（// @about），無法讓你知道它要做什麼	The header doesn't state a purpose (// @about), so you can't be told what it's meant to do
+第 {} 行有會改變文字顯示順序的隱藏字元，看到的和實際執行的可能不同	Line {} has hidden characters that change the order text is shown in. What you see may not be what runs
+第 {} 行有看不見的字元	Line {} has invisible characters
+第 {} 行特別長，可能藏了不想讓人看到的內容	Line {} is unusually long and may hide something you aren't meant to see
+找不到檔頭提到的函式「{}」	Can't find the function “{}” named in the header
+第 {} 行讀不懂：{}	Can't read line {}: {}
+用到了「{}」（第 {} 行）卻沒有在檔頭說明	Uses “{}” (line {}) without declaring it in the header
+要求了「{}」，但程式碼裡看不出在哪裡用到	Asks for “{}”, but the code doesn't show where it's used
+會連上網路，卻沒有寫明連到哪些網域（// @host）	Connects to the internet but doesn't say which domains it connects to (// @host)
+寫了會連到的網域，但程式碼裡沒有用到	Lists domains it connects to, but the code doesn't use them
+會取代現有的檔案；舊檔會先放進資源回收筒，放不進去就不會取代	Replaces existing files. Old files go to the Recycle Bin first; if they can't, they won't be replaced
+既能讀檔案又能連網，有機會把檔案內容送到 {}；預設每次執行前都會問你	Can both read files and connect to the internet, so it could send file contents to {}. By default you're asked before each run
+目前資料夾的路徑、選取的檔名和你填的內容，都有機會送到 {}	The current folder's path, selected file names and anything you fill in could all be sent to {}
+會自動執行又能連網，你沒有操作時也可能在傳資料	Runs automatically and can connect to the internet, so it may be sending data even when you're not doing anything
+網域寫的是「*」開頭，範圍包含底下所有的子網域	A domain starts with “*”, so it covers every subdomain under it
+會自動排出刪除、取代或執行程式的動作；這些一定會先等你確認	Queues actions that delete files, replace files or run programs automatically. These always wait for you to confirm
+會啟動其他程式，那個程式能做的事和你自己執行它時一樣多	Starts other programs, which can do anything you could do by running them yourself
+既能讀檔案又能開啟網址，有機會把檔案內容藏在網址裡送出去	Can both read files and open addresses, so it could hide file contents in an address and send them out
+第 {} 行在執行時才決定要用哪個功能，檢查時看不出來；沒有宣告的權限仍然會被擋下	Line {} decides which feature to use only when it runs, so the check can't tell; undeclared permissions are still blocked
+第 {} 行在執行時才決定要啟動哪個程式	Line {} decides which program to start only when it runs
+第 {} 行在執行時才決定要連到哪個網址；仍然只能連到檔頭寫明的網域	Line {} only decides which address to connect to while running. It can still only connect to the domains listed in the header
+第 {} 行的網址在執行時才組成	Line {} builds the web address only when it runs
+第 {} 行提到「{}」，它可以執行任意指令	Line {} mentions “{}”, which can run any command
+第 {} 行提到「{}」，那裡常放密碼或系統檔案	Line {} mentions “{}”, where passwords or system files are often kept
+第 {} 行的網址：{}	Address on line {}: {}
+第 {} 行有一長串看不懂的資料，可能是編碼過的內容	Line {} has a long run of unreadable data, possibly encoded content
+檔案太大，不像是插件。	This file is too big to be a plugin.
+這個檔案不是 UTF-8 文字。	This file isn't UTF-8 text.
+找不到設定資料夾	Can't find the settings folder
+設定檔正由其他視窗使用，請再試一次。	Another window is using the settings file. Try again.
+插件的內容和你同意的不同，請重新檢查並啟用。	The plugin isn't the same as the one you agreed to. Review it and turn it on again.
+這個插件沒有通過檢查。	This plugin didn't pass the check.
+無法計算雜湊值	Can't calculate the hash
+請用含有 Ctrl 或 Alt 的組合，或 F1–F12	Use a combination with Ctrl or Alt, or F1–F12
+「{}」是內建的快速鍵	“{}” is a built-in shortcut
+「{}」已經給插件「{}」使用	“{}” is already used by the plugin “{}”
+插件檔案剛剛又改過了，請看過新的內容再啟用。	The plugin file was just changed again. Review the new content before turning it on.
+原本裝著的插件剛剛又改過了，沒有取代它。請再新增一次。	The installed plugin was just changed again, so it wasn't replaced. Add it again.
+存不進設定資料夾，剛才的更動在關閉程式後會消失。	Can't save to the settings folder. Your latest changes will be lost when you close the app.
+{}: 檔案沒有全部處理完成，所以接下來的動作都沒有執行。	{}: Not all files were processed, so none of the actions after that were run.
+已套用主題	Theme applied
+這不是主題檔。	This isn't a theme file.
+已匯出主題	Theme exported
+檔案處理完才能重新啟動。	You can restart once the files are done processing.
+「{}」沒有需要做的事。	“{}” has nothing to do.
+已解壓縮到「{}」	Extracted to “{}”
+「{}」是系統或釘選的資料夾，無法在這裡刪除或搬移。	“{}” is a system or pinned folder and can't be deleted or moved from here.
+ZIP 裡的項目是唯讀的，請先解壓縮再操作。	Items in a ZIP are read-only. Extract them first.
+Windows 找不到「{}」。請檢查拼字，然後再試一次。	Windows can't find “{}”. Check the spelling and try again.
+無法存取剪貼簿	Can't access the clipboard
+已複製路徑	Path copied
+已把 {} 個項目加入暫存籃	Added to the shelf: {}
+已經在暫存籃裡了	Already on the shelf
+已複製	Copied
+插件已啟用	Plugin turned on
+已新增插件。要使用時，請到拼圖選單把它啟用。	Plugin added. To use it, turn it on from the puzzle menu.
+已移除插件	Plugin removed
+檔案操作進行中，完成後才能復原或重做。	A file operation is still running. You can undo or redo when it finishes.
+一次最多開啟 {} 個項目。	You can open up to {} items at once.
+解壓縮期間剪貼簿已有新內容，沒有取代它。	The clipboard changed during extraction, so it was left alone.
+已複製 {} 個項目	Items copied: {}
+檔案名稱不可以包含下列任意字元：\ / : * ? " < > |	A file name can't contain any of these characters: \ / : * ? " < > |
+複製 {} 個項目到「{}」	Copying to “{1}”: {0}
+移動 {} 個項目到「{}」	Moving to “{1}”: {0}
+選擇背景圖片	Choose a background image
+選擇背景影片	Choose a background video
+選擇字型檔	Choose a font file
+匯入主題	Import theme
+匯出主題	Export theme
+選擇插件檔	Choose a plugin file
+選擇起始資料夾	Choose a start folder
+選擇資料夾	Choose a folder
+圖片	Pictures
+影片	Videos
+字型	Font
+主題檔	Theme file
+插件檔	Plugin file
+已取消	Canceled
+找不到網站「{}」	Can't find the website “{}”
+「{}」指向你的電腦或區域網路，已經擋下	“{}” points to your PC or local network, so it was blocked
+等太久了	Timed out
+只能連到一般的 https 網址：{}	Only regular https addresses are allowed: {}
+不能設定標頭「{}」	Can't set the header “{}”
+要送出的內容太大	The content to send is too large
+「{}」不在允許連線的網站裡，已經擋下	“{}” isn't one of the websites it may connect to, so it was blocked
+無法連到「{}」：{}	Can't connect to “{}”: {}
+「{}」要轉到不允許的網址，已經擋下	“{}” tried to redirect to an address that isn't allowed, so it was blocked
+「{}」要把送出的內容轉到別的網站，已經擋下	“{}” tried to pass the sent content on to another website, so it was blocked
+轉址太多次	Too many redirects
+回應太大	The response is too large
+這台電腦沒有安裝 Windows 子系統 Linux 版。	Windows Subsystem for Linux isn't installed on this PC.
+檔案資料夾	File folder
+檔案	File
+{} 檔案	{} File
+找不到「{}」。它可能已被移動、重新命名或刪除。	Can't find “{}”. It may have been moved, renamed or deleted.
+您沒有存取「{}」的權限。	You don't have permission to access “{}”.
+找不到磁碟機「{}」。	Can't find drive “{}”.
+「{}」尚未就緒，請插入磁片或媒體。	“{}” isn't ready. Insert a disc or other media.
+「{}」沒有可辨識的檔案系統，可能需要格式化。	“{}” has no recognized file system. It may need formatting.
+「{}」正由另一個程式使用中。	“{}” is in use by another program.
+找不到網路位置「{}」。請檢查名稱與網路連線。	Can't find the network location “{}”. Check the name and your connection.
+與「{}」的網路連線已中斷。	The network connection to “{}” was lost.
+登入「{}」的使用者名稱或密碼不正確。	The user name or password for “{}” is incorrect.
+「{}」不是資料夾。	“{}” isn't a folder.
+系統無法存取「{}」。	The system can't access “{}”.
+無法開啟「{}」：{}	Can't open “{}”: {}
+其他	Other
+未指定	Unspecified
+空白 (0 KB)	Empty (0 KB)
+微小 (0 - 16 KB)	Tiny (0 – 16 KB)
+小 (16 KB - 1 MB)	Small (16 KB – 1 MB)
+中 (1 - 128 MB)	Medium (1 – 128 MB)
+大 (128 MB - 1 GB)	Large (128 MB – 1 GB)
+巨大 (> 1 GB)	Huge (> 1 GB)
+未來	Future
+今天	Today
+昨天	Yesterday
+本週稍早	Earlier this week
+上週	Last week
+本月稍早	Earlier this month
+上個月	Last month
+今年稍早	Earlier this year
+很久以前	A long time ago
+{} 個位元組	{} bytes
+上午	AM
+下午	PM
+{}/{}/{} {} {}:{}	{1}/{2}/{0} {4}:{5} {3}
+無法連線網路磁碟機：{}	Can't map the network drive: {}
+無法中斷網路磁碟機：{}	Can't disconnect the network drive: {}
+{}（已略過這一步）	{} (this step was skipped)
+{}（再按一次會略過這一步）	{} (try again to skip this step)
+操作發生未預期的錯誤	Something unexpected went wrong
+無法建立背景執行緒	Can't create a background thread
+沒有權限執行這個操作	You don't have permission to do this
+需要系統管理員權限	Administrator permission is required
+檔案正由另一個程式使用	The file is in use by another program
+找不到來源項目	Can't find the source item
+找不到目的地資料夾	Can't find the destination folder
+磁碟空間不足	Not enough disk space
+來源與目的地是同一個檔案	The source and destination are the same file
+目的地資料夾是來源資料夾本身或其子資料夾	The destination is the source folder or one of its subfolders
+目的地已有同名的項目	The destination already has an item with this name
+檔名或路徑太長	The file name or path is too long
+檔案太大，目的地檔案系統無法存放	The file is too large for the destination file system
+這個位置無法使用資源回收筒	The Recycle Bin isn't available here
+操作失敗（0x{}）	The operation failed (0x{})
+目的地已有同名的項目，已停止以免覆蓋	The destination already has an item with this name; stopped so it isn't overwritten
+這個位置無法使用資源回收筒，已停止以免永久刪除	The Recycle Bin isn't available here; stopped so nothing is permanently deleted
+檔案名稱無效	The file name isn't valid
+「{}」{}	“{}”: {}
+有兩個以上的項目會叫做「{}」	More than one item would be named “{}”
+已經有名為「{}」的項目	There's already an item named “{}”
+找不到「{}」	Can't find “{}”
+無法寫入「{}」：{}	Can't write to “{}”: {}
+無法把「{}」原本的內容留在資源回收筒，所以沒有取代它	Couldn't keep the original contents of “{}” in the Recycle Bin, so it wasn't replaced
+無法取代「{}」	Can't replace “{}”
+無法建立「{}」：{}	Can't create “{}”: {}
+不能是空白	Can't be blank
+不能包含 \ / : * ? " < > |	Can't contain \ / : * ? " < > |
+結尾不能是句點或空白	Can't end with a period or space
+新增資料夾	New folder
+新增 文字文件	New Text Document
+無法產生不重複的名稱	Can't come up with a unique name
+有項目沒有放回原位，其餘的先不動	Some items weren't put back, so the rest were left as they are
+（另有 {} 個項目）	 (and {} more)
+無法復原：{}{}	Can't undo: {}{}
+無法重做：{}{}	Can't redo: {}{}
+「{}」原本所在的資料夾已不存在	The folder “{}” was in no longer exists
+原位置已有「{}」	“{}” already exists in the original location
+「{}」裡面還有其他項目，所以留著	“{}” still contains other items, so it was kept
+無法移除「{}」：{}	Can't remove “{}”: {}
+無法讀取資源回收筒：{}	Can't read the Recycle Bin: {}
+「{}」已不在資源回收筒中	“{}” is no longer in the Recycle Bin
+程式正在結束	The app is closing
+無法壓縮這個項目	Can't compress this item
+選取的項目中有多個「{}」，無法放進同一個壓縮檔	The selection has more than one “{}”, and they can't go in the same archive
+已建立壓縮檔，但連結資料夾的內容沒有包含在內	Archive created, but the contents of linked folders weren't included
+壓縮失敗：{}	Compression failed: {}
+未知的錯誤	Unknown error
+解壓縮	Extract
+部分項目無法解壓縮：{}	Some items couldn't be extracted: {}
+解壓縮失敗：{}	Extraction failed: {}
+無法解壓縮到「{}」：{}	Can't extract to “{}”: {}
+壓縮檔受密碼保護	The archive is password-protected
+檔案已損毀或不是支援的壓縮格式	The file is damaged or isn't a supported archive format
+無法執行「{}」：{}	Can't run “{}”: {}
+無法拖曳：{}	Can't drag: {}
+兩個程式有一個是以系統管理員身分執行，Windows 不允許在它們之間拖放檔案。	One of the two programs is running as administrator, so Windows doesn't allow dragging files between them.
+儲存在本機	Stored locally
+桌面	Desktop
+下載	Downloads
+文件	Documents
+音樂	Music
+卸除式磁碟	Removable Disk
+網路磁碟機	Network Drive
+光碟機	CD Drive
+RAM 磁碟	RAM Disk
+本機磁碟	Local Disk
+電腦	Computer
+檔案共用	File share
+其他 {} 個項目	Other items: {}
+關閉##更新	Off
+有新版時通知	Notify me
+自動更新	Update automatically
+看不懂 GitHub 的回應	Can't understand GitHub's response
+GitHub 暫時限制了連線次數，請一小時後再試	GitHub is limiting connections for now. Try again in an hour
+GitHub 回應了錯誤 {}	GitHub returned error {}
+下載的檔案不完整，沒有更新	The downloaded file is incomplete, so nothing was updated
+下載的檔案和 GitHub 提供的 SHA-256 不同，已經丟棄	The downloaded file doesn't match the SHA-256 from GitHub, so it was discarded
+更新的壓縮檔打不開	Can't open the update archive
+更新的壓縮檔裡沒有 explorer.exe，或不只一個	The update archive has no explorer.exe, or more than one
+更新的檔案太大	The update file is too large
+另一個視窗正在更新	Another window is updating
+沒有權限寫入程式所在的資料夾「{}」，請到下載頁自己下載	No permission to write to the app's folder “{}”. Download it yourself from the download page
+無法更新程式檔	Can't update the program file
+無法更新程式檔：{}。已經還原成原本的版本	Can't update the program file: {}. The original version was restored
+無法更新程式檔。原本的程式現在是「{}」，請把它改名回「{}」	Can't update the program file. The original program is now “{}”. Rename it back to “{}”
+這一版已經從 GitHub 撤下	This version was taken down from GitHub
+這不是比較新的版本	This isn't a newer version
+這一版沒有可以自動安裝的檔案	This version has no file that can be installed automatically
+GitHub 沒有提供 SHA-256，無法核對，所以沒有自動更新	GitHub didn't provide a SHA-256, so the file can't be verified and wasn't updated automatically
+下載的檔案不是 64 位元的 Windows 程式，或已經損壞	The downloaded file isn't a 64-bit Windows program, or it's damaged
+這一版標示為 {}，但程式檔裡寫的是 {}，所以沒有更新	This version is labeled {}, but the program file says {}, so nothing was updated
+程式檔裡沒有版本資訊，所以沒有自動更新	The program file has no version information, so it wasn't updated automatically
+剛剛又發佈了更新的版本，請看過說明再更新	An even newer version was just released. Read its notes before updating
+還沒有正式發佈的版本	No version has been released yet
+最新的發佈「{}」看不出版本	Can't tell the version of the latest release, “{}”
+有新版 {}	New version {}
+已經略過 {}	Skipped {}
+已經是最新版	You're up to date
+無法重新啟動：{}	Can't restart: {}
+找不到這個壓縮檔。它可能已被移動、重新命名或刪除。	Can't find this archive. It may have been moved, renamed or deleted.
+您沒有存取這個壓縮檔的權限。	You don't have permission to access this archive.
+這個壓縮檔正由另一個程式使用中。	This archive is in use by another program.
+磁碟空間不足。	Not enough disk space.
+壓縮檔的內容已損毀。	The contents of the archive are damaged.
+這個壓縮檔使用了無法直接讀取的壓縮方式，請改用「全部解壓縮」。	This archive uses a compression method that can't be read directly. Use “Extract all” instead.
+壓縮檔受密碼保護，無法在這裡開啟內容。	This archive is password-protected, so its contents can't be opened here.
+這不是有效的 ZIP 壓縮檔，或是檔案已損毀。	This isn't a valid ZIP archive, or the file is damaged.
+壓縮檔裡已經沒有這個資料夾。	This folder is no longer in the archive.
+壓縮檔裡已經沒有這些項目。	These items are no longer in the archive.
+強調色	Accent
+文字	Text
+內容區	Content area
+側邊欄	Sidebar
+分頁列	Tab bar
+網址列	Address bar
+狀態列	Status bar
+選單與視窗	Menus and windows
+選取的項目	Selected items
+純黑	Black
+午夜藍	Midnight
+北歐	Nordic
+葡萄	Grape
+森林	Forest
+咖啡	Coffee
+酒紅	Wine
+深海	Deep sea
+米紙	Paper
+櫻花	Sakura
+薄荷	Mint
+晴空	Clear sky
+填滿	Fill
+完整顯示	Fit
+延展	Stretch
+並排	Tile
+置中	Center
+常用	Home
+圖庫	Gallery
+本機	This PC
+網路	Network
+超大圖示	Extra large icons
+大圖示	Large icons
+中圖示	Medium icons
+小圖示	Small icons
+清單	List
+詳細資料	Details
+內容##檢視	Content
+名稱	Name
+修改日期	Date modified
+類型	Type
+大小	Size
+建立日期	Date created
+資料夾	Folder
+壓縮檔	Archive
+程式碼	Code
+應用程式	App
+{} - 搜尋結果	{} - Search results
+快速預覽	Quick preview
+命令面板	Command palette
+暫存籃	Shelf
+顏色標籤	Color tags
+批次重新命名	Batch rename
+資料夾大小	Folder sizes
+空間分析	Disk usage
+尋找重複檔案	Find duplicates
+檔案雜湊值	File hashes
+還原上次的分頁	Restore last tabs
+選取檔案後按空白鍵，不開程式就看內容	Press Space to look inside a file
+Ctrl+Shift+P，打幾個字就能執行指令	Type to run commands (Ctrl+Shift+P)
+從各處收集檔案，再一次複製或移動	Collect files, then copy or move them
+右鍵替檔案和資料夾標上顏色	Right-click files and folders to color-code them
+選取多個項目，一次取代文字或編號	Replace text or number many items
+「大小」欄位也列出資料夾（會讀取子資料夾）	Folder sizes in lists (reads subfolders)
+用方塊圖看是什麼佔用了空間	See what takes up space
+比對內容，找出目前資料夾裡的重複檔案	Compare contents in this folder
+計算 MD5、SHA-1、SHA-256 並比對	MD5, SHA-1, SHA-256 with compare
+啟動時開啟上次關閉時的所有分頁	Open all tabs from last time at startup
+「{}」已經改變或不在允許的範圍裡，沒有動它	“{}” has changed or is outside the allowed area, so it was left alone
+同時處理的圖片和檔案太大，已經停止	The pictures and files being processed at once are too large, so it was stopped
+插件不能暫停	Plugins can't pause
+執行太久，已經停止	Stopped: it ran for too long
+插件沒有說明它需要「{}」，已經擋下	Blocked: the plugin didn't declare that it needs “{}”
+路徑太長	The path is too long
+不知道「{}」在哪個資料夾	Don't know which folder “{}” is in
+不能使用「{}」這樣的路徑	A path like “{}” isn't allowed
+「{}」不在目前資料夾或選取的項目裡，已經擋下	Blocked: “{}” isn't in the current folder or selected items
+不能更動「{}」	“{}” can't be changed
+要做的事太多，已經停止	Stopped: there are too many things to do
+「{}」已經存在，這個動作不會覆蓋檔案（要取代得用 overwrite 權限的功能）	“{}” already exists. This action doesn't overwrite files (replacing one takes a function that needs the overwrite permission)
+「{}」不是現有的檔案，不能取代	“{}” isn't an existing file, so it can't be replaced
+內容太大，插件一次最多處理 64 MB	The content is too large. A plugin can handle up to 64 MB at once
+圖片尺寸太大	The picture's dimensions are too large
+看不懂這個圖片格式	Can't recognize this picture format
+設定的名稱要有 1 到 200 個字元	Setting names must be 1 to 200 characters long
+插件最多只能記住 256 KB 的設定	A plugin can remember up to 256 KB of settings
+檔名太長	The file name is too long
+「{}」不能當檔名：{}	“{}” can't be a file name: {}
+這是 Windows 保留的名稱	This name is reserved by Windows
+無法讀取「{}」：{}	Can't read “{}”: {}
+（內容太長，後面的沒有顯示）	(Too long; the rest is not shown)
+「{}」裡的項目太多	There are too many items in “{}”
+「{}」太大，插件最多只能讀 2 MB 的文字	“{}” is too big. Plugins can read up to 2 MB of text
+只能開啟一般的 http 或 https 網址：{}	Only regular http or https addresses can be opened: {}
+沒有指定要執行的程式	No program was given to run
+程式參數裡有無效的字元	The program arguments contain an invalid character
+內容太大，不能當成文字	The content is too large to use as text
+只能轉 90 度的倍數	Can only rotate by multiples of 90 degrees
+圖片尺寸太大或不正確	The picture's dimensions are too large or not valid
+無法處理這張圖片	Can't process this picture
+裁切的範圍超出圖片	The crop area goes outside the picture
+連線次數太多，已經停止	Too many connections, so it was stopped
+自動執行時不能跳出輸入框	Can't show an input box while running automatically
+問太多次了，已經停止	It asked too many times, so it was stopped
+不能把外觀的「{}」設成「{}」	Can't set the appearance option “{}” to “{}”
+更新畫面太多次，已經停止	It updated the screen too many times, so it was stopped
+找不到函式「{}」	Can't find the function “{}”
+執行太久或用太多記憶體，已經停止	It ran too long or used too much memory, so it was stopped
+第 {} 行：{}	Line {}: {}
+緊密	Compact
+標準	Standard
+寬鬆	Relaxed
+紅色	Red
+橘色	Orange
+黃色	Yellow
+綠色	Green
+藍色	Blue
+紫色	Purple
+灰色	Gray
+讀不到這個字型檔，改用原本的字型。	Can't read this font file, so the original font is used.
+這個字型畫不出文字，改用原本的字型。	This font can't draw text, so the original font is used.
+〔{} 個空白〕	[spaces: {}]
+低風險	Low risk
+中風險：會更動檔案、連網或自動執行	Medium risk: changes files, connects to the internet or runs automatically
+高風險：請確定你信任它的來源	High risk: make sure you trust its source
+新增自訂插件	Add custom plugin
+啟用自訂插件	Turn on custom plugin
+自訂插件	Custom plugins
+會連到這些網域	Connects to these domains
+會在這些時候自動執行	Runs automatically at these times
+會加上這些按鈕	Adds these buttons
+工具列	Toolbar
+右鍵選單	Right-click menu
+{}：{}	{}: {}
+建議的快速鍵	Suggested shortcut
+使用快速鍵 {}	Use the shortcut {}
+選項	Options
+只做可以復原的更動時直接執行	Run without asking when all changes can be undone
+自動執行時，可以復原的更動直接做	When running automatically, make undoable changes right away
+關閉時，自動執行想做的更動會先放進拼圖選單等你確認。刪除、取代和執行程式不論開關都會先問。	When this is off, changes from automatic runs wait in the puzzle menu for you to confirm. Deleting, replacing and running programs always ask first, whether this is on or off.
+連網前不用再問	Don't ask again before connecting to the internet
+這個插件能讀取檔案又能連網，開啟後就不會再提醒你。	This plugin can read files and connect to the internet. Once this is on, you won't be warned again.
+快速鍵	Shortcut
+移除快速鍵	Remove shortcut
+還原外觀	Reset appearance
+清除它記住的資料	Clear the data it remembers
+要啟用「{}」嗎？自訂插件不是由本程式提供的，啟用後它就能做下面列出的事。	Turn on “{}”? Custom plugins don't come with this app. Once on, it can do everything listed below.
+這個插件還沒有檢查過，或檔案在你同意之後被改過。請重新看一次再決定要不要啟用。	This plugin hasn't been reviewed, or its file was changed after you agreed to it. Look it over again before you decide to turn it on.
+這個插件還沒有檢查過，或檔案在你同意之後被改過，所以現在是關閉的。	This plugin hasn't been reviewed, or its file was changed after you agreed to it, so it's off.
+已經有同樣檔名的插件「{}」，新增後會取代它。	There's already a plugin with this file name: “{}”. Adding this one replaces it.
+原本裝著的那一份被改過，和你同意時的內容不同。取代後，那些修改就不見了；要留著的話請先複製一份。	The installed copy has been edited and no longer matches what you agreed to. Replacing it will lose those changes; make a copy first if you want to keep them.
+版本 {}	Version {}
+沒有註明作者	No author given
+作者 {}	By {}
+作者說它的用途	What the author says it's for
+（沒有說明）	(No description)
+這段是作者自己寫的，程式無法確認是不是真的。	The author wrote this. The app can't confirm that it's true.
+程式碼實際會做的事	What the code actually does
+只會計算文字和顯示訊息，不會讀取或更動任何檔案。	Only works with text and shows messages. It doesn't read or change any files.
+{}（第 {} 行）	{} (line {})
+作者要求了這項權限，但檢查時找不到用在哪裡，可能被藏起來了。	The author asked for this permission, but the check couldn't find where it's used. It may be hidden.
+檢查結果	Check results
+沒有通過檢查，不能新增：	Didn't pass the check and can't be added:
+沒有通過檢查，不能啟用：	Didn't pass the check and can't be turned on:
+其他要注意的事：	Other things to watch out for:
+隱藏原始碼	Hide source code
+查看原始碼	View source code
+檢查只能找出看得到的行為，不能保證安全。只使用你信任的來源提供的插件。	The check only finds visible behavior and can't guarantee safety. Only use plugins from sources you trust.
+我看過上面的內容，也信任這個插件的來源	I've read the above and trust where this plugin comes from
+我同意它不必我按就自動執行	I agree to let it run automatically without me pressing anything
+我同意它讀取檔案，也連到上面列出的網域	I agree to let it read files and also connect to the domains listed above
+我了解風險，啟用	I understand the risk; turn on
+取代	Replace
+新增插件	Add plugin
+取消	Cancel
+新增後預設是關閉的	It stays off after you add it
+確定要移除這個插件嗎？	Remove this plugin?
+移除	Remove
+停用	Turn off
+啟用…	Turn on…
+執行	Run
+這不是文字，無法顯示內容。	This isn't text, so its contents can't be shown.
+⋯⋯只顯示前面 {}，全部有 {}	… Only the first {} is shown, out of {} in total
+把「{}」改名為「{}」	Rename “{}” to “{}”
+複製「{}」到「{}」	Copy “{}” to “{}”
+移動「{}」到「{}」	Move “{}” to “{}”
+新增資料夾「{}」	Create folder “{}”
+新增文字檔「{}」（{} 個字元）	Create text file “{}” (characters: {})
+新增檔案「{}」（{}）	Create file “{}” ({})
+取代「{}」，新內容是 {}	Replace “{}” with new contents ({})
+把「{}」丟到資源回收筒	Move “{}” to the Recycle Bin
+{}⋯⋯（還有 {} 個字元，按一下看全部）	{}… (characters left: {}; click to see all)
+把 {} 個字元放進剪貼簿	Put text on the clipboard (characters: {})
+用瀏覽器開啟網址	Open an address in the browser
+開啟「{}」	Open “{}”
+參數 {}：{}	Argument {}: {}
+（空白）	(empty)
+沒有參數	No arguments
+執行程式「{}」	Run the program “{}”
+刪除	Delete
+可執行	Executable
+插件要做這些事	The plugin wants to do this
+「{}」要做下面 {} 件事，確認之後才會開始。	Actions “{0}” wants to take: {1}. Nothing starts until you confirm.
+有 {} 個現有的檔案會被取代，舊的會放進資源回收筒。	Existing files to be replaced: {}. The old ones go to the Recycle Bin.
+其中會刪除 {} 個項目。請仔細看過再繼續。	Items to be deleted: {}. Check carefully before you continue.
+有些動作要特別留意。請仔細看過再繼續。	Some of these actions need extra care. Check carefully before you continue.
+按一下看內容	Click to see the contents
+網址或參數太長，沒辦法完整顯示給你看，所以不能執行。	An address or argument is too long to show you in full, so this can't run.
+一次最多開啟 {} 個網址或程式，這次有 {} 個，所以不能執行。	Only {} addresses or programs can be opened at once. This has {}, so it can't run.
+以後只做可以復原的更動時，不用再問	Don't ask again when all changes can be undone
+檔案的更動可以用 Ctrl+Z 復原。	File changes can be undone with Ctrl+Z.
+開啟網址和執行程式沒有辦法復原。	Opened addresses and programs can't be undone.
+選擇…	Choose…
+尚未選擇	Nothing chosen
+圖片太大，無法顯示	The picture is too large to show
+請按下組合鍵…	Press a key combination…
+按這裡設定	Click to set
+插件「{}」想問你	The plugin “{}” has a question
+插件看得到你填的內容，請不要輸入密碼。	The plugin can see what you fill in. Don't enter passwords.
+確定	OK
+插件要連上網路	A plugin wants to connect to the internet
+「{}」能讀取檔案，又能連上網路，所以有機會把檔案內容傳出去。要讓它執行嗎？	“{}” can read files and connect to the internet, so it could send file contents out. Let it run?
+只能連到這些網域	It can only connect to these domains
+這個插件以後不用再問	Don't ask again for this plugin
+插件：{}	Plugin: {}
+關閉	Close
+想做 {} 件事，等你確認	Actions waiting for you to confirm: {}
+想連上網路，等你確認	Wants to connect to the internet; waiting for you to confirm
+不要執行	Don't run
+來自插件「{}」的訊息	Message from plugin “{}”
+複製	Copy
+新增分頁 (Ctrl+T)	New tab (Ctrl+T)
+關閉分頁	Close tab
+關閉其他分頁	Close other tabs
+關閉右側分頁	Close tabs to the right
+複製分頁	Duplicate tab
+還原##視窗	Restore
+最大化	Maximize
+最小化	Minimize
+上一頁 (Alt+向左鍵)	Back (Alt+Left)
+下一頁 (Alt+向右鍵)	Forward (Alt+Right)
+往上 (Alt+向上鍵)	Up (Alt+Up)
+載入中…	Loading…
+重新整理 (F5)	Refresh (F5)
+沒有子資料夾	No subfolders
+搜尋 {}	Search {}
+清除	Clear
+全部解壓縮	Extract all
+新增	New
+排序	Sort
+檢視	View
+篩選	Filter
+查看更多	See more
+顯示或隱藏詳細資料窗格 (Alt+P)	Show or hide the details pane (Alt+P)
+剪下	Cut
+貼上	Paste
+重新命名	Rename
+分享	Share
+文字文件	Text Document
+遞增	Ascending
+遞減	Descending
+分組依據	Group by
+(無)	(None)
+詳細資料窗格	Details pane
+顯示	Show
+隱藏的項目	Hidden items
+副檔名	File name extensions
+項目核取方塊	Item check boxes
+清除篩選	Clear filter
+連線網路磁碟機…	Map network drive…
+中斷網路磁碟機連線…	Disconnect network drive…
+復原	Undo
+重做	Redo
+壓縮成 ZIP 檔案	Compress to ZIP file
+複製路徑	Copy path
+全選	Select all
+全部不選	Select none
+反向選擇	Invert selection
+內容	Properties
+{} 個項目	Items: {}
+已選取 {} 個項目	{} selected
+正在搜尋…	Searching…
+設定 (Ctrl+,)	Settings (Ctrl+,)
+插件（有 {} 件事等你確認）	Plugins (waiting for you to confirm: {})
+插件	Plugins
+{}（插件「{}」）	{} (plugin “{}”)
+其他插件按鈕	More plugin buttons
+還原插件改過的外觀	Undo appearance changes from plugins
+開啟	Open
+可以加入自己寫的或別人分享的插件。加入前會先檢查它會做什麼。	Add plugins you wrote or got from others. You'll see what each one does before it's added.
+需要檢查	Needs review
+無法讀取	Can't be read
+新增自訂插件…	Add custom plugin…
+開啟插件資料夾	Open plugins folder
+暫存籃：把檔案拖到這裡，或在檔案上按右鍵加入	Shelf: drag files here, or right-click a file to add it
+暫存籃是空的。把檔案拖到這裡收集起來。	The shelf is empty. Drag files here to collect them.
+全部複製到這個資料夾	Copy all to this folder
+全部移動到這個資料夾	Move all to this folder
+清空暫存籃（檔案不會被刪除）	Clear shelf (files aren't deleted)
+…還有 {} 個	…and {} more
+在新分頁中開啟	Open in new tab
+解壓縮到 ZIP 所在的資料夾	Extract to the ZIP's folder
+空白鍵	Space
+選擇其他應用程式開啟…	Open with another app…
+開啟檔案位置	Open file location
+從快速存取取消釘選	Unpin from Quick access
+釘選到快速存取	Pin to Quick access
+中斷連線	Disconnect
+從我的最愛移除	Remove from Favorites
+新增至我的最愛	Add to Favorites
+從最近使用移除	Remove from Recent
+全部解壓縮…	Extract all…
+移除標籤	Remove tag
+工具	Tools
+在終端機中開啟	Open in Terminal
+顯示更多選項	Show more options
+加入暫存籃	Add to shelf
+批次重新命名…	Batch rename…
+檔案雜湊值…	File hashes…
+空間分析…	Disk usage…
+尋找重複檔案…	Find duplicates…
+排序方式	Sort by
+分組方式	Group items by
+重新整理	Refresh
+關閉詳細資料窗格 (Alt+P)	Close the details pane (Alt+P)
+正在載入…	Loading…
+選取單一檔案以取得更多資訊。	Select a single file to get more information.
+找不到這個項目。它可能已被移動、重新命名或刪除。	Can't find this item. It may have been moved, renamed or deleted.
+檔案位置	Location
+檔案系統	File system
+已使用	Used
+可用空間	Free space
+容量	Capacity
+尺寸	Dimensions
+這個檔案只存在雲端，下載後才能預覽內容。	This file is only in the cloud. Download it to see a preview.
+預覽	Preview
+{} 個檔案	Files: {}
+{} 個資料夾	Folders: {}
+內容##資料夾裡有什麼	Contents
+，	, 
+總大小	Total size
+正在計算…	Calculating…
+（不含資料夾）	 (folders not included)
+資料夾路徑	Folder path
+類型: {}	Type: {}
+修改日期: {}	Date modified: {}
+大小: {}	Size: {}
+正在處理…	Working on it…
+沒有符合篩選條件的項目。	No items match your filter.
+沒有符合搜尋條件的項目。	No items match your search.
+此資料夾是空的。	This folder is empty.
++ 複製到 {}	+ Copy to {}
+→ 移動到 {}	→ Move to {}
+您釘選或經常使用的資料夾會顯示在這裡。	Folders you pin or use often will show up here.
+您最近開啟的檔案會顯示在這裡。	Files you opened recently will show up here.
+加入我的最愛的檔案會顯示在這裡。\n若要加入，請在檔案上按一下滑鼠右鍵，然後選取 [加入我的最愛]。	Your favorite files will show up here.\nTo add one, right-click a file and select [Add to Favorites].
+這裡還沒有分享的檔案。\n選取檔案後按一下工具列的 [分享]，即可傳送給其他人。	No shared files here yet.\nSelect a file and click [Share] on the toolbar to send it to someone.
+快速存取	Quick access
+最近使用	Recent
+我的最愛	Favorites
+存取日期	Date accessed
+活動	Activity
+裝置和磁碟機	Devices and drives
+複製到 {}	Copy to {}
+移動到 {}	Move to {}
+{} 可用，共 {}	{} free of {}
+無法預覽這個檔案。	This file can't be previewed.
+這張圖片沒有內容。	This picture is empty.
+只顯示開頭 2 MB	Showing the first 2 MB only
+{} 行	Lines: {}
+{} 列、{} 欄{}	Rows: {}, columns: {}{}
+（未完整顯示）	 (not all shown)
+無法讀取這個 WSL 位置。	Can't read this WSL location.
+這個檔案太大，請先解壓縮再開啟。	This file is too big. Extract it first, then open it.
+壓縮檔裡已經沒有這個項目。	This item is no longer in the archive.
+這是空白檔案。	This file is empty.
+這張圖片沒有可以顯示的內容，可能是全透明的，或檔案已損毀。	There's nothing to show. The picture may be fully transparent, or the file is damaged.
+無法解開這張圖片。檔案可能已損毀，或系統沒有安裝對應的解碼器。	Can't decode this picture. The file may be damaged, or Windows doesn't have the right codec.
+無法讀取這個檔案。它可能正由另一個程式使用中，或您沒有存取權限。	Can't read this file. It may be in use by another program, or you don't have permission.
+讀取這個檔案時發生錯誤。	Something went wrong while reading this file.
+關閉 (空白鍵)	Close (Space)
+還原大小 (F11)	Restore size (F11)
+放大 (F11)	Enlarge (F11)
+開啟 (Enter)	Open (Enter)
+包含	Contains
+{} 個檔案，{} 個資料夾	Files: {}, folders: {}
+這份文件來自網際網路，為了安全不會自動預覽。\n如果您信任來源，可以按下面的按鈕繼續。	This document came from the internet, so it isn't previewed automatically for your safety.\nIf you trust the source, use the button below to continue.
+仍要預覽	Preview anyway
+無法播放這個檔案。系統可能沒有安裝對應的解碼器。	Can't play this file. Windows may not have the right codec.
+無法預覽這份文件，請直接開啟。	Can't preview this document. Open it instead.
+這個表格沒有內容。	This table is empty.
+這個壓縮檔是空的。	This archive is empty.
+暫停	Pause
+播放	Play
+音量 {}%	Volume {}%
+外觀	Appearance
+背景	Background
+版面與檔案	Layout and files
+語言	Language
+進階	Advanced
+主題與資料	Theme and data
+設定	Settings
+關閉 (Esc)	Close (Esc)
+跟著 Windows	Follow Windows
+淺色	Light
+深色	Dark
+深淺模式	Mode
+配色	Color scheme
+選了配色後，下面個別改過的顏色會一起重設。	Choosing a scheme also resets the individual colors below.
+各部位的顏色	Individual colors
+文字與大小	Text and size
+系統預設	System default
+選擇檔案…	Choose file…
+缺少的字會用原本的字型補上	Missing characters use the original font
+介面大小	Interface size
+也可以按 Ctrl 加 + 或 −	You can also press Ctrl with + or −
+清單列高	Row height
+把配色和背景存成檔案，可以備份或分享；背景的圖片和影片只記位置，不包含檔案本身	Save colors and background as a file to back up or share. Only the location of the background picture or video is saved, not the file itself
+匯出…	Export…
+會取代目前的配色和背景	Replaces your current colors and background
+匯入…	Import…
+設定資料夾	Settings folder
+設定檔、檢視記錄和自訂插件都放在這裡	Settings, view history and custom plugins are kept here
+還原##設定	Reset
+配色、個別顏色和背景改回預設	Colors and background go back to the defaults
+確定還原	Confirm reset
+還原全部設定	Reset all settings
+插件的開關、視窗位置和開著的分頁不受影響	Plugin switches, window position and open tabs are kept
+原本的配色	Original colors
+自訂顏色	Custom color
+預設	Default
+改回預設	Reset to default
+搜尋字型	Search fonts
+沒有符合的字型	No matching fonts
+無法預覽	No preview
+沒有中文字	No Latin letters
+沒有中文字，會用原本的字型補上	No Latin letters; the original font fills them in
+無	None
+漸層	Gradient
+圖片##背景	Picture
+影片##背景	Video
+漸層的顏色	Gradient colors
+起點	Start
+終點	End
+兩色對調	Swap colors
+方向	Direction
+還沒有選圖片；也可以用 GIF 動畫	No picture chosen yet. GIF animations work too
+讀不到這張圖片，可能已經移走或格式不支援：{}	Can't read this picture. It may have been moved, or the format isn't supported: {}
+{}\n也可以用 GIF 動畫	{}\nGIF animations work too
+選擇圖片…	Choose picture…
+還沒有選影片	No video chosen yet
+無法開啟這部影片，可能是檔案損壞，或電腦沒有對應的解碼器：{}	Can't open this video. The file may be damaged, or this PC doesn't have the right codec: {}
+選擇影片…	Choose video…
+擺放方式	Placement
+模糊	Blur
+播放動畫	Play animation
+影片和 GIF 會循環播放，固定靜音，會多用一些電力；關掉只顯示第一格	Videos and GIFs loop, always muted, and use a bit more power. Turn off to show only the first frame
+視窗不在前景時暫停	Pause when the window isn't in front
+切到其他程式時停住，比較省電	Stops while you use other apps to save power
+介面遮蓋程度	Interface opacity
+越低背景越清楚，越高文字越好讀	Lower shows more of the background; higher makes text easier to read
+顯示範圍	Show behind
+整個視窗	Whole window
+只有檔案區	File area only
+版面	Layout
+網址列下面的新增、剪下、排序、檢視那一排	The row under the address bar with New, Cut, Sort and View
+檔案清單	File list
+預設檢視	Default view
+沒有個別調整過的資料夾都用這個	Used by folders you haven't adjusted yourself
+按一下就開啟	Open with a single click
+不必按兩下；要選取時按住 Ctrl 或拖曳框選	No double-click needed. To select, hold Ctrl or drag a box
+顯示隱藏的項目	Show hidden items
+顯示副檔名	Show file name extensions
+顯示項目核取方塊	Show item check boxes
+日期格式	Date format
+跟著語言	Match language
+啟動與新分頁	Startup and new tabs
+起始位置	Start location
+開啟程式或新增分頁時顯示	Shown when the app or a new tab opens
+選擇資料夾…	Choose folder…
+跟著 Windows（{}）	Follow Windows ({})
+檔案類型的說明和右鍵選單的「顯示更多選項」由 Windows 提供，仍會是系統的語言。	File type descriptions and the “Show more options” menu come from Windows, so they stay in the system language.
+摺疊	Collapse
+展開	Expand
+請先開啟或選取一個資料夾。	Open or select a folder first.
+網路位置和壓縮檔裡面不支援這項功能。	This doesn't work in network locations or inside archives.
+請先開啟要尋找的資料夾。	Open the folder you want to search first.
+請先選取一個檔案。	Select a file first.
+請先把檔案從壓縮檔解壓縮出來。	Extract the file from the archive first.
+輸入指令、資料夾或路徑	Type a command, folder or path
+沒有符合的項目。	No matches.
+前往 {}	Go to {}
+新增文字文件	New text document
+把暫存籃的項目複製到這裡	Copy shelf items here
+把暫存籃的項目移動到這裡	Move shelf items here
+清空暫存籃	Clear shelf
+新增分頁	New tab
+上一頁	Back
+下一頁	Forward
+上一層	Up
+切換詳細資料窗格	Toggle details pane
+切換顯示隱藏的項目	Toggle hidden items
+切換顯示副檔名	Toggle file name extensions
+切換項目核取方塊	Toggle item check boxes
+檢視：{}	View: {}
+排序方式：{}	Sort by: {}
+排序：遞增	Sort: ascending
+排序：遞減	Sort: descending
+取消分組	Ungroup
+分組方式：{}	Group by: {}
+標上{}標籤	Tag: {}
+關閉插件：{}	Turn off plugin: {}
+啟用插件：{}	Turn on plugin: {}
+{}標籤　{}	{} tag  {}
+這裡沒有可以重新命名的項目。請先開啟資料夾並選取檔案。	There's nothing to rename here. Open a folder and select files first.
+尋找	Find
+取代為	Replace
+空白 = 刪掉找到的文字	Blank = remove the found text
+前綴	Prefix
+加在最前面	Added at the start
+後綴	Suffix
+加在副檔名之前	Added before the extension
+新名稱	New name
+空白 = 沿用原本的名稱	Blank = keep the original name
+編號	Number
+從	Start
+位數	Digits
+大小寫	Case
+不變	Keep
+大寫	UPPER
+小寫	lower
+包含副檔名	Include extension
+重新命名 {} 個項目	Rename items: {}
+{} 個項目的新名稱有問題	New names with problems: {}
+完成後可以按 Ctrl+Z 整批復原	You can undo the whole batch with Ctrl+Z
+名稱重複	Duplicate name
+資料夾裡已經有這個名稱	This name is already in the folder
+已讀取 {} 個檔案，共 {}	Files read: {}, total {}
+正在分析「{}」…	Analyzing “{}”…
+這個資料夾沒有佔用空間。	This folder takes up no space.
+檔案都很小，沒有列出細項。	The files are all small, so they aren't listed one by one.
+在檔案總管中開啟這個資料夾	Open this folder in File Explorer
+顯示選取的項目	Show the selected item
+點資料夾可以往裡面看	Click a folder to look inside
+{}　{} 個檔案	{}  Files: {}
+{}，{} 個檔案	{}, files: {}
+有 {} 組檔案在掃描後變動過，已略過沒有刪除。	Groups that changed after the scan, skipped and not deleted: {}
+已找到 {} 個檔案，比對了 {}	Files found: {}, compared {}
+正在尋找「{}」裡的重複檔案…	Looking for duplicates in “{}”…
+沒有內容相同的檔案。	No files have the same contents.
+{} 組相同的檔案，多佔了 {}	Groups of identical files: {}, wasting {}
+每組保留一個	Keep one per group
+{} 個檔案，每個 {}	Files: {}, {} each
+在資料夾中顯示\n{}	Show in folder\n{}
+把勾選的 {} 個檔案丟到資源回收筒	Move checked files to Recycle Bin: {}
+正在確認檔案沒有變動…	Making sure the files haven't changed…
+可以空出 {}	Frees {}
+每組至少會保留一個檔案	At least one file in each group is kept
+找不到這個檔案。	Can't find this file.
+資料夾沒有雜湊值，請選取檔案。	Folders don't have hashes. Select a file.
+這個檔案只存在雲端，下載後才能計算。	This file is only in the cloud. Download it to calculate its hash.
+正在計算… {} / {}	Calculating… {} / {}
+與網站提供的值比對	Compare with the value from the website
+貼上 MD5、SHA-1 或 SHA-256	Paste an MD5, SHA-1 or SHA-256
+相符，檔案內容正確。	Match. The file contents are correct.
+不相符！這個檔案和提供的值不一樣。	No match! This file is different from the value given.
+這看起來不是 MD5、SHA-1 或 SHA-256。	This doesn't look like an MD5, SHA-1 or SHA-256.
+更新	Updates
+只在你按「立即檢查」時才連線	Connects only when you select “Check now”
+每天最多檢查一次，有新版時在狀態列提示	Checks at most once a day and shows new versions in the status bar
+每天最多檢查一次，在背景下載並核對，下次啟動時就是新版	Checks at most once a day, then downloads and verifies in the background. The new version is used the next time you start
+自動檢查更新	Check for updates
+目前版本 {}	Current version {}
+上次檢查：{}	Last checked: {}
+還沒有檢查過	Not checked yet
+正在檢查…	Checking…
+正在更新…	Updating…
+重新啟動…	Restart…
+查看新版…	See new version…
+立即檢查	Check now
+前往下載頁	Download page
+更新來源	Update source
+{} 已經準備好，重新啟動後生效	{} is ready. Restart to use it
+{} 已經準備好	{} is ready
+重新啟動後就是新版，開著的分頁會留著。也可以先繼續使用，下次啟動時生效。	Restarting switches to the new version and keeps your open tabs. You can also keep working; it takes effect the next time you start.
+立即重新啟動	Restart now
+這一版沒有附說明。	This version has no release notes.
+認不出這一版的哪個附件是程式，請到下載頁自己下載。	Can't tell which attachment in this version is the program. Download it yourself from the download page.
+GitHub 沒有提供這個檔案的 SHA-256，無法核對內容。	GitHub didn't provide a SHA-256 for this file, so its contents can't be verified.
+更新並重新啟動	Update and restart
+略過這一版	Skip this version
+一次給的內容太多	Too much content at once
+畫面上的元件太多	Too many elements on the screen
+看不懂的元件：{}	Unknown element: {}

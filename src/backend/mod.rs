@@ -1,13 +1,19 @@
 //! 與 Windows／檔案系統打交道的部分，全部不得阻塞 UI 執行緒。
+pub mod dialog;
 pub mod drop;
+pub mod fonts;
 pub mod hash;
+pub mod http;
 pub mod icons;
+pub mod image_edit;
 pub mod listing;
 pub mod netdrive;
 pub mod ops;
 pub mod picture;
 pub mod places;
 pub mod scan;
+pub mod update;
+pub mod video;
 pub mod viewer;
 pub mod window;
 pub mod zipfs;
