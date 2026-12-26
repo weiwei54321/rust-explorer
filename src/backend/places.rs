@@ -1535,7 +1535,9 @@ mod tests {
             s.elapsed(), p.quick.len(), p.quick.iter().filter(|q| q.pinned).count(), p.recent.len(),
             p.drives.iter().map(|d| (&d.name, &d.drive)).collect::<Vec<_>>(), p.onedrive.is_some()
         );
-        assert!(!p.quick.is_empty() && !p.drives.is_empty());
+        // GitHub 的測試主機是全新的帳號，不一定有快速存取
+        assert!(!p.quick.is_empty() || std::env::var_os("CI").is_some());
+        assert!(!p.drives.is_empty());
         assert!(p.recent.is_sorted_by(|a, b| a.accessed >= b.accessed));
         assert!(p.recent.iter().all(|r| !r.path.is_dir()));
         assert_eq!(p.children(&Location::ThisPc).unwrap().len(), p.drives.len());
@@ -1551,6 +1553,9 @@ mod tests {
         };
         assert!(nodes.iter().any(|n| n.name == "Windows" && n.has_children));
         assert!(!nodes.iter().any(|n| n.name == "$Recycle.Bin"));
-        assert_eq!(display_name(Path::new(r"C:\Users")), "使用者");
+        // 這個名稱是 Windows 給的
+        if !crate::i18n::differs() {
+            assert_eq!(display_name(Path::new(r"C:\Users")), "使用者");
+        }
     }
 }

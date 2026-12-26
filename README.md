@@ -290,6 +290,8 @@ cargo test
 
 標為 `ignored` 的測試會真的操作檔案或顯示系統視窗，並可能改變「最近使用」與快速存取的常用資料夾，需要時才手動執行。
 
+每次推送到 GitHub 也會自動測試、編譯並製作安裝檔（`.github/workflows/build.yml`）。結果在專案的 Actions 分頁，全部成功時可以從該次執行的頁面下載 `explorer.exe` 和安裝檔，保留 7 天。不會自動發佈。
+
 ## 授權
 
 Copyright (c) 2026 weiwei(co2_tw)

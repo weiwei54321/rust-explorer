@@ -1280,6 +1280,10 @@ mod tests {
         let mut seen = vec![0, 1, 512, 1023, 1024, 10_239, 10_240, 1_022_976, 1_023_999, 1_024_000, 1 << 20, 1 << 30, 1 << 40];
         seen.extend((0..50).map(|i| 1_234_567u64 << (i % 30)));
         for n in seen {
+            // 不到 1 KB 時系統會寫出單位的名稱，語言不同就沒辦法比
+            if n < 1024 && crate::i18n::differs() {
+                continue;
+            }
             let mut buf = [0u16; 64];
             unsafe { StrFormatByteSizeW(n as i64, &mut buf) };
             let sys = String::from_utf16_lossy(&buf[..buf.iter().position(|&c| c == 0).unwrap()]);
