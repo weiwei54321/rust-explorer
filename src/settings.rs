@@ -39,6 +39,77 @@ impl Density {
 
 pub const ZOOMS: [u16; 9] = [80, 90, 100, 110, 125, 140, 150, 175, 200];
 
+/// 什麼時候省電
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SaverMode {
+    Off,
+    /// 使用電池，或 Windows 的省電模式開著
+    Battery,
+    Always,
+}
+
+impl SaverMode {
+    pub const ALL: [SaverMode; 3] = [SaverMode::Off, SaverMode::Battery, SaverMode::Always];
+    pub fn name(self) -> &'static str {
+        match self {
+            SaverMode::Off => tr!("關閉##省電"),
+            SaverMode::Battery => tr!("使用電池時"),
+            SaverMode::Always => tr!("一律開啟"),
+        }
+    }
+}
+
+/// 省電模式：什麼時候開，開了以後少做哪些事
+#[derive(Clone, Debug, PartialEq)]
+pub struct Saver {
+    pub mode: SaverMode,
+    /// GIF 和影片背景停在目前這一格
+    pub still: bool,
+    /// 不做淡入淡出和平滑捲動
+    pub calm: bool,
+    /// 每秒最多畫 30 次
+    pub cap: bool,
+    /// 插件的定時執行先停下
+    pub timers: bool,
+    /// 不重新計算資料夾大小
+    pub sizes: bool,
+}
+
+impl Default for Saver {
+    fn default() -> Self {
+        Saver { mode: SaverMode::Battery, still: true, calm: true, cap: true, timers: true, sizes: true }
+    }
+}
+
+impl Saver {
+    pub fn active(&self, p: crate::backend::power::Status) -> bool {
+        match self.mode {
+            SaverMode::Off => false,
+            SaverMode::Battery => p.battery || p.saver,
+            SaverMode::Always => true,
+        }
+    }
+
+    fn set(&mut self, k: &str, v: &str) {
+        let on = v == "true";
+        match k {
+            "still" => self.still = on,
+            "calm" => self.calm = on,
+            "cap" => self.cap = on,
+            "timers" => self.timers = on,
+            "sizes" => self.sizes = on,
+            _ => {}
+        }
+    }
+
+    fn to_text(&self) -> String {
+        format!(
+            "saver={:?}\nsaver.still={}\nsaver.calm={}\nsaver.cap={}\nsaver.timers={}\nsaver.sizes={}\n",
+            self.mode, self.still, self.calm, self.cap, self.timers, self.sizes
+        )
+    }
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct Settings {
     pub show_hidden: bool,
@@ -75,6 +146,7 @@ pub struct Settings {
     pub iso_date: bool,
     /// 自動檢查更新
     pub update: crate::backend::update::Mode,
+    pub saver: Saver,
 }
 
 impl Default for Settings {
@@ -103,6 +175,7 @@ impl Default for Settings {
             folder_view: ViewMode::Details,
             iso_date: false,
             update: Default::default(),
+            saver: Saver::default(),
         }
     }
 }
@@ -149,6 +222,8 @@ impl Settings {
                 }
                 "iso_date" => s.iso_date = v == "true",
                 "update" => s.update = Mode::ALL.into_iter().find(|m| format!("{m:?}") == v).unwrap_or(s.update),
+                "saver" => s.saver.mode = SaverMode::ALL.into_iter().find(|m| format!("{m:?}") == v).unwrap_or(s.saver.mode),
+                _ if k.starts_with("saver.") => s.saver.set(&k[6..], v),
                 _ if k.starts_with("look.") => s.look.set(&k[5..], v),
                 _ => {
                     if let Some(p) = k.strip_prefix("plugin.").and_then(|id| Plugin::ALL.into_iter().find(|p| p.id() == id)) {
@@ -186,6 +261,7 @@ impl Settings {
             self.iso_date,
             self.update
         );
+        t += &self.saver.to_text();
         t += &self.look.to_text();
         if !self.tabs.is_empty() {
             // 路徑裡不可能有「|」
@@ -236,7 +312,24 @@ mod tests {
         (s.zoom, s.density, s.sidebar, s.start) = (125, Density::Relaxed, false, r"D:\a=b".into());
         (s.folder_view, s.iso_date, s.single_click) = (ViewMode::Tiles, true, true);
         s.update = Mode::Auto;
+        s.saver = Saver { mode: SaverMode::Always, still: false, calm: true, cap: false, timers: false, sizes: true };
         assert_eq!(Settings::parse(&s.to_text()), s);
+    }
+
+    #[test]
+    fn saver_follows_the_power() {
+        use crate::backend::power::Status;
+        let plugged = Status::default();
+        let battery = Status { battery: true, saver: false };
+        let windows = Status { battery: false, saver: true };
+        let at = |mode| Saver { mode, ..Saver::default() };
+        assert!([plugged, battery, windows].iter().all(|p| !at(SaverMode::Off).active(*p)));
+        assert!([plugged, battery, windows].iter().all(|p| at(SaverMode::Always).active(*p)));
+        let b = at(SaverMode::Battery);
+        assert!(!b.active(plugged) && b.active(battery) && b.active(windows));
+        // 舊版存的設定沒有這幾行，要用預設值
+        assert_eq!(Settings::parse("zoom=125\n").saver, Saver::default());
+        assert_eq!(Settings::parse("saver=Sometimes\nsaver.cap=false\n").saver, Saver { cap: false, ..Saver::default() });
     }
 
     #[test]

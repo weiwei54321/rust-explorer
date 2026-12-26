@@ -11,6 +11,7 @@ pub mod netdrive;
 pub mod ops;
 pub mod picture;
 pub mod places;
+pub mod power;
 pub mod scan;
 pub mod startup;
 pub mod takeover;

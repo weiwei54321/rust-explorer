@@ -15,7 +15,7 @@ use crate::backend::fonts;
 use crate::i18n::{self, Lang};
 use crate::look::{ACCENTS, Back, Fit, Look, Mode, Part, SCHEMES, color_text};
 use crate::model::*;
-use crate::settings::{Density, Settings, ZOOMS};
+use crate::settings::{Density, SaverMode, Settings, ZOOMS};
 use crate::theme::{self, g};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -24,17 +24,19 @@ enum Page {
     Look,
     Back,
     Layout,
+    Power,
     Language,
     More,
 }
 
 impl Page {
-    const ALL: [Page; 5] = [Page::Look, Page::Back, Page::Layout, Page::Language, Page::More];
+    const ALL: [Page; 6] = [Page::Look, Page::Back, Page::Layout, Page::Power, Page::Language, Page::More];
     fn label(self) -> (&'static str, &'static str) {
         match self {
             Page::Look => (g::PALETTE, tr!("外觀")),
             Page::Back => (g::PICTURE, tr!("背景")),
             Page::Layout => (g::LAYOUT, tr!("版面與檔案")),
+            Page::Power => (g::LEAF, tr!("省電")),
             Page::Language => (g::GLOBE, tr!("語言")),
             Page::More => (g::GEAR, tr!("進階")),
         }
@@ -69,6 +71,10 @@ const PICK_W: f32 = 200.0;
 impl View {
     pub fn advanced() -> Self {
         View { page: Page::More, ..Default::default() }
+    }
+
+    pub fn power() -> Self {
+        View { page: Page::Power, ..Default::default() }
     }
 
     pub fn show(&mut self, ctx: &Context, st: &mut AppState, out: &mut Vec<Action>) {
@@ -106,6 +112,7 @@ impl View {
                     Page::Look => self.look(ui, &mut st.settings, out),
                     Page::Back => back(ui, st, out),
                     Page::Layout => layout(ui, &mut st.settings, out),
+                    Page::Power => power(ui, st),
                     Page::Language => language(ui, &mut st.settings),
                     Page::More => {
                         super::update::section(ui, &mut st.settings, &st.update, out);
@@ -669,9 +676,10 @@ fn preview(ui: &mut Ui, st: &mut AppState) {
     let side = Rect::from_min_max(pos2(r.left(), top.bottom()), pos2(r.left() + r.width() * 0.22, r.bottom()));
     let main = Rect::from_min_max(side.right_top(), r.max);
     ui.painter().rect_filled(r, 0.0, c.base);
+    let hold = st.saves(|s| s.still);
     let look = &st.settings.look;
     if look.back != Back::None {
-        shrunk(ui, if look.whole { r } else { main }, r.height() / screen.y.max(1.0), |ui, r| st.backdrop.paint(ui, r, look));
+        shrunk(ui, if look.whole { r } else { main }, r.height() / screen.y.max(1.0), |ui, r| st.backdrop.paint(ui, r, look, hold));
     }
     let p = ui.painter();
     p.rect_filled(top, 0.0, c.navbar);
@@ -757,6 +765,31 @@ fn layout(ui: &mut Ui, s: &mut Settings, out: &mut Vec<Action>) {
             }
         });
     });
+}
+
+// ───────────── 省電 ─────────────
+
+fn power(ui: &mut Ui, st: &mut AppState) {
+    let now = match st.power {
+        p if p.saver => tr!("Windows 的省電模式開著"),
+        p if p.battery => tr!("正在使用電池"),
+        _ => tr!("接著電源"),
+    };
+    let state = if st.saving { trf!("{}，正在省電", now) } else { trf!("{}，沒有省電", now) };
+    let s = &mut st.settings.saver;
+    let modes = SaverMode::ALL;
+    let k = choose(ui, "saver", tr!("省電模式"), &state, &modes.map(SaverMode::name), modes.iter().position(|m| *m == s.mode));
+    if let Some(k) = k {
+        s.mode = modes[k];
+    }
+    dim(ui, tr!("「使用電池時」也包括 Windows 開啟省電模式的時候，接上電源並關掉 Windows 的省電模式就會恢復。"));
+
+    head(ui, tr!("省電時"));
+    toggle(ui, tr!("背景停在目前這一格"), tr!("GIF 和影片背景先不播放"), &mut s.still);
+    toggle(ui, tr!("關閉介面動畫"), tr!("選單、提示不淡入淡出，捲動到某個項目時直接跳過去"), &mut s.calm);
+    toggle(ui, tr!("每秒最多畫 30 次"), tr!("捲動、拖曳和動畫時少畫一些，反應會稍微慢一點"), &mut s.cap);
+    toggle(ui, tr!("暫停插件的定時執行"), tr!("每隔幾分鐘執行的插件先停下，不省電時補跑一次"), &mut s.timers);
+    toggle(ui, tr!("不重新計算資料夾大小"), tr!("已經算好的照樣顯示，不會為了更新而讀取所有子資料夾"), &mut s.sizes);
 }
 
 // ───────────── 語言 ─────────────

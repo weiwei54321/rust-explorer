@@ -8,6 +8,7 @@
 //!   ctrlclick x,y   shiftclick x,y
 //!   key [Ctrl+][Shift+][Alt+]<egui 鍵名>   text <字串>   shot <檔案.png>   print（印出分頁狀態）
 //!   idle <ms>（停止主動重繪，回報這段時間畫了幾個 frame；接近 0 才正常）
+//!   spin <ms>（一直重畫，像捲動或拖曳時那樣，回報畫了幾個 frame 與每秒幾次）
 //!   theme <light|dark>   extdrag x,y <檔案>（模擬從其他程式拖進來）   extdrop x,y <檔案>   extleave
 //!   pick <Background|Video|Font|Theme|SaveTheme|Plugin|StartFolder> <檔案>（當成使用者在對話框選了它）
 //!   hit x,y（印出系統認為那裡是視窗的哪個部位）   where（印出視窗位置）
@@ -32,6 +33,8 @@ pub struct DevScript {
     mods: Modifiers,
     /// (結束時間, 已畫的 frame 數)
     idle: Option<(Instant, u32)>,
+    /// (開始時間, 結束時間, 已畫的 frame 數)
+    spin: Option<(Instant, Instant, u32)>,
 }
 
 enum Step {
@@ -41,6 +44,7 @@ enum Step {
     Shot(String),
     Print,
     Idle(u64),
+    Spin(u64),
     Theme(bool),
     Ext(Option<drop::Drag>),
     Hit(i32, i32),
@@ -72,6 +76,7 @@ impl DevScript {
             shots_pending: Default::default(),
             mods: Modifiers::NONE,
             idle: None,
+            spin: None,
         })
     }
 
@@ -149,6 +154,7 @@ impl DevScript {
             "sleep" => out.push_back(Step::Sleep(arg.parse().unwrap())),
             "shot" => out.push_back(Step::Shot(arg.into())),
             "idle" => out.push_back(Step::Idle(arg.parse().unwrap())),
+            "spin" => out.push_back(Step::Spin(arg.parse().unwrap())),
             "theme" => out.push_back(Step::Theme(arg == "light")),
             "hit" => out.push_back(Step::Hit(xy(arg).x as i32, xy(arg).y as i32)),
             "where" => out.push_back(Step::Where),
@@ -214,6 +220,15 @@ impl DevScript {
             println!("idle frames={frames}");
             self.idle = None;
         }
+        if let Some((from, end, frames)) = &mut self.spin {
+            if Instant::now() < *end {
+                *frames += 1;
+                ctx.request_repaint();
+                return;
+            }
+            println!("spin frames={frames} fps={:.1}", f64::from(*frames) / from.elapsed().as_secs_f64());
+            self.spin = None;
+        }
         ctx.request_repaint();
         if self.started.elapsed() > Duration::from_secs(60) {
             eprintln!("dev script 逾時");
@@ -250,6 +265,7 @@ impl DevScript {
                 Step::Hit(x, y) => println!("hit {x},{y} = {}", window::hit_test(st.hwnd, x, y)),
                 Step::Where => println!("where {:?}", window::placement(st.hwnd)),
                 Step::Idle(ms) => self.idle = Some((Instant::now() + Duration::from_millis(ms), 0)),
+                Step::Spin(ms) => self.spin = Some((Instant::now(), Instant::now() + Duration::from_millis(ms), 0)),
                 Step::Print => {
                     let t = st.tab();
                     println!(

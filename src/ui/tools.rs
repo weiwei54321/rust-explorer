@@ -57,6 +57,9 @@ impl OpenTool {
     pub fn settings() -> Self {
         Self::other(State::Settings(Default::default()))
     }
+    pub fn power() -> Self {
+        Self::other(State::Settings(super::settings::View::power()))
+    }
     pub fn advanced() -> Self {
         Self::other(State::Settings(super::settings::View::advanced()))
     }

@@ -521,6 +521,8 @@ pub enum Action {
     Takeover(crate::backend::takeover::Ask),
     /// 打開設定的「進階」頁
     OpenAdvanced,
+    /// 打開設定的「省電」頁
+    OpenPower,
     /// 開系統的檔案對話框，選好後變成 `Picked`
     Pick(Pick),
     Picked(Pick, PathBuf),
@@ -595,6 +597,16 @@ pub struct AppState {
     pub backdrop: crate::ui::backdrop::Backdrop,
     pub update: crate::backend::update::Updater,
     pub takeover: crate::backend::takeover::Takeover,
+    /// 電源狀態，以及照設定現在要不要省電；app.rs 每個 frame 更新
+    pub power: crate::backend::power::Status,
+    pub saving: bool,
+}
+
+impl AppState {
+    /// 省電中，而且使用者選了要少做這件事
+    pub fn saves(&self, pick: impl Fn(&crate::settings::Saver) -> bool) -> bool {
+        self.saving && pick(&self.settings.saver)
+    }
 }
 
 impl AppState {

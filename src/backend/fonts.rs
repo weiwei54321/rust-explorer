@@ -1,4 +1,5 @@
 //! 電腦上安裝的字型：清單只讀登錄檔，範例圖才讀字型檔，而且在背景產生。
+//! 介面用的系統字型對應到記憶體，不整個讀進來。
 
 use eframe::egui::{
     Color32, ColorImage, Context, FontData, FontDefinitions, FontFamily, FontId, Pos2, TextureHandle,
@@ -372,6 +373,81 @@ fn draw(bytes: &[u8], key: &Key, options: TextOptions) -> Option<Drawn> {
     image.pixels().iter().any(|p| p.a() > 0).then_some(Drawn { image, native })
 }
 
+// ───────────── 介面用的系統字型 ─────────────
+
+/// 對應到記憶體的字型檔。只有實際用到的部分會讀進來，而且是和檔案共用的頁面，
+/// 不算這個程式自己的記憶體；整個讀進來的話，中日韓字型光正黑體和雅黑就要 50 MB 以上。
+struct Mapped {
+    at: *const u8,
+    len: usize,
+}
+
+// 唯讀，而且直到解除對應之前都有效
+unsafe impl Send for Mapped {}
+unsafe impl Sync for Mapped {}
+
+impl AsRef<[u8]> for Mapped {
+    fn as_ref(&self) -> &[u8] {
+        unsafe { std::slice::from_raw_parts(self.at, self.len) }
+    }
+}
+
+impl Drop for Mapped {
+    fn drop(&mut self) {
+        use windows::Win32::System::Memory::{MEMORY_MAPPED_VIEW_ADDRESS, UnmapViewOfFile};
+        unsafe { _ = UnmapViewOfFile(MEMORY_MAPPED_VIEW_ADDRESS { Value: self.at as *mut _ }) };
+    }
+}
+
+/// 字型檔不會這麼大；超過就當作有問題，改用一般的讀法
+const MAP_LIMIT: i64 = 256 << 20;
+
+fn map(path: &str) -> Option<Mapped> {
+    use windows::Win32::Foundation::{CloseHandle, GENERIC_READ};
+    use windows::Win32::Storage::FileSystem::*;
+    use windows::Win32::System::Memory::*;
+    unsafe {
+        // 不讓別人同時寫入：對應期間檔案被截短的話，讀到那裡會當掉。可以改名或刪除，舊內容會留到解除對應
+        let file = CreateFileW(
+            &windows::core::HSTRING::from(path),
+            GENERIC_READ.0,
+            FILE_SHARE_READ | FILE_SHARE_DELETE,
+            None,
+            OPEN_EXISTING,
+            FILE_ATTRIBUTE_NORMAL,
+            None,
+        )
+        .ok()?;
+        let mut size = 0i64;
+        let ok = GetFileSizeEx(file, &mut size).is_ok() && size > 0 && size <= MAP_LIMIT;
+        let section = if ok { CreateFileMappingW(file, None, PAGE_READONLY, 0, 0, None).ok() } else { None };
+        _ = CloseHandle(file);
+        let section = section?;
+        // 對應好之後，檔案和對應物件都由系統留著，代碼可以先關
+        let view = MapViewOfFile(section, FILE_MAP_READ, 0, 0, 0);
+        _ = CloseHandle(section);
+        (!view.Value.is_null()).then(|| Mapped { at: view.Value as *const u8, len: size as usize })
+    }
+}
+
+/// `C:\Windows\Fonts` 裡的字型檔；第一次要時才打開，之後一直共用同一份。
+/// 對應不了（例如被別的程式鎖住寫入）就整個讀進來；讀不到是 None。
+pub fn system(file: &str) -> Option<eframe::egui::epaint::text::Blob> {
+    type Blob = eframe::egui::epaint::text::Blob;
+    static OPEN: Mutex<Vec<(String, Option<Blob>)>> = Mutex::new(Vec::new());
+    let mut open = OPEN.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some((_, b)) = open.iter().find(|(f, _)| f == file) {
+        return b.clone();
+    }
+    let path = format!(r"C:\Windows\Fonts\{file}");
+    let blob: Option<Blob> = match map(&path) {
+        Some(m) => Some(Arc::new(m)),
+        None => std::fs::read(&path).ok().map(|b| Arc::new(b) as Blob),
+    };
+    open.push((file.to_owned(), blob.clone()));
+    blob
+}
+
 #[cfg(test)]
 pub mod tests {
     use super::*;
@@ -455,5 +531,17 @@ pub mod tests {
         assert_eq!(e("Courier 10,12,15", "coure.fon"), None);
         assert_eq!(e("(TrueType)", "a.ttf"), None);
         assert_eq!(e("@Arial (TrueType)", "arial.ttf"), None);
+    }
+
+    /// 系統字型只開一次，內容和檔案一樣，而且畫得出字
+    #[test]
+    fn system_fonts_are_shared() {
+        let a = system("segoeui.ttf").expect("Windows 都有 Segoe UI");
+        let b = system("segoeui.ttf").unwrap();
+        assert!(Arc::ptr_eq(&a, &b));
+        let bytes: &[u8] = (*a).as_ref();
+        assert_eq!(bytes, std::fs::read(r"C:\Windows\Fonts\segoeui.ttf").unwrap());
+        assert!(usable(bytes));
+        assert!(system("沒有這個字型.ttf").is_none());
     }
 }

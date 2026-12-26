@@ -89,6 +89,8 @@ struct Slot {
     value: Option<Total>,
     at: Instant,
     busy: bool,
+    /// 上次算了多久
+    took: Duration,
 }
 
 #[derive(Default)]
@@ -102,6 +104,8 @@ struct SizeShared {
     wake: Condvar,
     /// 換資料夾時加一，讓還在算的停下來
     generation: AtomicU64,
+    /// 省電中：只顯示算好的，不重算也不算新的
+    hold: AtomicBool,
 }
 
 /// 資料夾大小的快取與背景計算。
@@ -112,11 +116,24 @@ pub struct Sizes {
 }
 
 const STALE: Duration = Duration::from_secs(60);
+/// 算得越久的資料夾越晚才重算：至少隔 `STALE`，或是花掉時間的這麼多倍
+const STALE_TIMES: u32 = 30;
+const STALE_MAX: Duration = Duration::from_secs(30 * 60);
+
+/// 算好的大小多久之後要重算。只看得到資料夾裡面一層的變化，所以只能定時重算；
+/// 但像使用者資料夾這種要讀好幾秒的，每分鐘重讀一次太耗電。
+fn stale_after(took: Duration) -> Duration {
+    (took * STALE_TIMES).clamp(STALE, STALE_MAX)
+}
 
 impl Sizes {
     pub fn new(ctx: &Context) -> Self {
-        let shared =
-            SizeShared { state: Mutex::default(), wake: Condvar::new(), generation: AtomicU64::new(0) };
+        let shared = SizeShared {
+            state: Mutex::default(),
+            wake: Condvar::new(),
+            generation: AtomicU64::new(0),
+            hold: AtomicBool::new(false),
+        };
         Sizes { shared: Arc::new(shared), started: OnceLock::new(), ctx: ctx.clone() }
     }
 
@@ -124,15 +141,15 @@ impl Sizes {
     pub fn get(&self, p: &Path) -> Option<Total> {
         let mut s = lock(&self.shared.state);
         if let Some(v) = s.slots.get(p)
-            && (v.busy || v.at.elapsed() < STALE)
+            && (v.busy || v.at.elapsed() < stale_after(v.took) || self.shared.hold.load(Ordering::Relaxed))
         {
             return v.value;
         }
-        if !allowed(p) {
+        if !allowed(p) || self.shared.hold.load(Ordering::Relaxed) {
             return None;
         }
-        let value = s.slots.get(p).and_then(|v| v.value);
-        s.slots.insert(p.to_path_buf(), Slot { value, at: Instant::now(), busy: true });
+        let (value, took) = s.slots.get(p).map_or((None, Duration::ZERO), |v| (v.value, v.took));
+        s.slots.insert(p.to_path_buf(), Slot { value, at: Instant::now(), busy: true, took });
         s.queue.push_back(p.to_path_buf());
         drop(s);
         self.started.get_or_init(|| {
@@ -153,10 +170,18 @@ impl Sizes {
         s.slots.retain(|_, v| !v.busy);
     }
 
+    /// 省電時停下：還在算的放棄，之後只顯示算好的。
+    pub fn hold(&self, on: bool) {
+        self.shared.hold.store(on, Ordering::Relaxed);
+        if on {
+            self.leave();
+        }
+    }
+
     /// 使用者要求重新整理：全部重算，但先保留舊值免得畫面閃爍。
     pub fn refresh(&self) {
         self.leave();
-        let old = Instant::now().checked_sub(STALE).unwrap_or_else(Instant::now);
+        let old = Instant::now().checked_sub(STALE_MAX).unwrap_or_else(Instant::now);
         lock(&self.shared.state).slots.values_mut().for_each(|v| v.at = old);
     }
 }
@@ -172,13 +197,15 @@ fn size_worker(sh: &SizeShared, ctx: &Context) {
                 s = sh.wake.wait(s).unwrap_or_else(|e| e.into_inner());
             }
         };
+        let start = Instant::now();
         let t = total(&p, || sh.generation.load(Ordering::Relaxed) == generation);
+        let took = start.elapsed();
         let mut s = lock(&sh.state);
         if s.slots.len() > 20_000 {
             s.slots.retain(|_, v| v.busy);
         }
         if let (Some(t), Some(v)) = (t, s.slots.get_mut(&p)) {
-            *v = Slot { value: Some(t), at: Instant::now(), busy: false };
+            *v = Slot { value: Some(t), at: Instant::now(), busy: false, took };
         }
         drop(s);
         // 一次完成很多個小資料夾時，不必每個都重畫
@@ -376,6 +403,27 @@ pub fn duplicates(root: &Path, p: &Progress) -> Vec<Same> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn slow_folders_wait_longer() {
+        assert_eq!(stale_after(Duration::ZERO), STALE);
+        assert_eq!(stale_after(Duration::from_millis(500)), STALE);
+        assert_eq!(stale_after(Duration::from_secs(4)), Duration::from_secs(120));
+        assert_eq!(stale_after(Duration::from_secs(600)), STALE_MAX);
+    }
+
+    #[test]
+    fn held_sizes_do_not_scan() {
+        let ctx = Context::default();
+        let sizes = Sizes::new(&ctx);
+        let dir = std::env::temp_dir();
+        sizes.hold(true);
+        assert_eq!(sizes.get(&dir), None);
+        assert!(lock(&sizes.shared.state).queue.is_empty() && sizes.started.get().is_none());
+        sizes.hold(false);
+        assert_eq!(sizes.get(&dir), None);
+        assert!(lock(&sizes.shared.state).slots.contains_key(&dir));
+    }
 
     #[test]
     fn sizes_tree_duplicates() {
