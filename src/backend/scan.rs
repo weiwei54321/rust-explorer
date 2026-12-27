@@ -17,7 +17,7 @@ use windows::Win32::Foundation::HANDLE;
 use windows::Win32::Storage::FileSystem::{BY_HANDLE_FILE_INFORMATION, GetFileInformationByHandle};
 
 use super::hash::{self, Algorithm};
-use super::listing::lock;
+use super::listing::{self, lock};
 use super::places;
 
 const REPARSE: u32 = 0x400;
@@ -65,24 +65,96 @@ pub struct Total {
     pub dirs: u64,
 }
 
-fn total(root: &Path, keep_going: impl Fn() -> bool) -> Option<Total> {
+/// 資料夾大小算到哪裡了；給要說明原因的地方（快速預覽）用。
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum SizeState {
+    Ready(Total),
+    /// 正在算，到目前為止數到的
+    Counting(Total),
+    /// 排隊中，還沒開始
+    Waiting,
+    /// 省電中，不計算
+    Held,
+    /// 捷徑連結（junction、symlink），不跟進去算
+    Link,
+    /// 網路位置、ZIP 裡面：不計算
+    Skipped,
+}
+
+/// 往下數整個資料夾，`run` 隨時記下進度；`keep_going` 回傳 false 就放棄。
+/// 一層就可能有幾十萬個項目，所以邊讀邊加，只留下子資料夾的路徑。
+fn total(root: &Path, run: &Run, keep_going: impl Fn() -> bool) -> Option<Total> {
     let mut t = Total::default();
     let mut todo = vec![root.to_path_buf()];
+    let mut seen = 0u32;
     while let Some(d) = todo.pop() {
         if !keep_going() {
             return None;
         }
-        for f in read(&d) {
-            if f.dir {
-                t.dirs += 1;
-                todo.push(f.path);
-            } else {
+        let Ok(rd) = fs::read_dir(&d) else { continue };
+        for e in rd.flatten() {
+            seen = seen.wrapping_add(1);
+            if seen.is_multiple_of(2048) {
+                if !keep_going() {
+                    return None;
+                }
+                run.show(&t);
+            }
+            // Windows 上這一步不會再碰磁碟
+            let Ok(m) = e.metadata() else { continue };
+            let redirected = m.file_attributes() & REPARSE != 0;
+            if m.is_dir() {
+                // 與 `read` 相同：雲端之類重新導向的資料夾不進去
+                if !redirected {
+                    t.dirs += 1;
+                    todo.push(e.path());
+                }
+            } else if !(redirected && m.file_type().is_symlink()) {
                 t.files += 1;
-                t.bytes += f.size;
+                t.bytes += m.len();
             }
         }
+        run.show(&t);
     }
     Some(t)
+}
+
+/// 正在算的那一次：進度與停止。
+#[derive(Default)]
+struct Run {
+    stop: AtomicBool,
+    /// 讓位給快速預覽要的資料夾：停下後重新排隊
+    bumped: AtomicBool,
+    bytes: AtomicU64,
+    files: AtomicU64,
+    dirs: AtomicU64,
+}
+
+impl Run {
+    fn show(&self, t: &Total) {
+        self.bytes.store(t.bytes, Ordering::Relaxed);
+        self.files.store(t.files, Ordering::Relaxed);
+        self.dirs.store(t.dirs, Ordering::Relaxed);
+    }
+
+    fn so_far(&self) -> Total {
+        Total {
+            bytes: self.bytes.load(Ordering::Relaxed),
+            files: self.files.load(Ordering::Relaxed),
+            dirs: self.dirs.load(Ordering::Relaxed),
+        }
+    }
+
+    fn halt(&self, bump: bool) {
+        if bump {
+            self.bumped.store(true, Ordering::SeqCst);
+        }
+        self.stop.store(true, Ordering::SeqCst);
+    }
+
+    fn stopped(&self) -> bool {
+        self.stop.load(Ordering::SeqCst)
+    }
 }
 
 struct Slot {
@@ -91,28 +163,199 @@ struct Slot {
     busy: bool,
     /// 上次算了多久
     took: Duration,
+    /// 快速預覽在等，排在清單前面
+    urgent: bool,
+    /// 清單的「大小」欄也要
+    listed: bool,
+    /// 是捷徑連結，不計算
+    link: bool,
+    /// 正在算的話，它的進度
+    run: Option<Arc<Run>>,
 }
 
+impl Slot {
+    fn asked(value: Option<Total>, took: Duration, urgent: bool) -> Self {
+        Slot { value, at: Instant::now(), busy: true, took, urgent, listed: !urgent, link: false, run: None }
+    }
+}
+
+/// 同時最多算幾個資料夾；同一顆機械硬碟上一次只算一個
+const WORKERS: usize = 2;
+
 #[derive(Default)]
-struct SizeState {
+struct Board {
+    /// 快速預覽要的，先算
+    urgent: VecDeque<PathBuf>,
     queue: VecDeque<PathBuf>,
     slots: HashMap<PathBuf, Slot>,
+    /// 正在算的，以及它在哪顆機械硬碟上
+    running: Vec<(PathBuf, Option<u32>)>,
+    /// 磁碟機代號 → 機械硬碟編號；SSD 和查不到的是 None
+    disks: HashMap<char, Option<u32>>,
+}
+
+impl Board {
+    fn disk(&mut self, p: &Path) -> Option<u32> {
+        let c = listing::drive_letter(p)?;
+        *self.disks.entry(c).or_insert_with(|| spinning_disk(c))
+    }
+
+    /// 這顆機械硬碟上已經有一個在算了。
+    /// 資料已在系統快取時兩個同時算會快一些（D:\ 整個清單約 28 秒 vs 50 秒），
+    /// 但沒在快取時讀寫頭會來回跳，所以刻意一次一個；預覽要的會插隊。
+    fn disk_busy(&self, disk: Option<u32>) -> bool {
+        disk.is_some() && self.running.iter().any(|r| r.1 == disk)
+    }
+
+    fn line(&mut self, urgent: bool) -> &mut VecDeque<PathBuf> {
+        if urgent { &mut self.urgent } else { &mut self.queue }
+    }
+
+    /// 下一個可以開始算的：預覽要的優先。同一顆機械硬碟一次只算一個，兩個一起算磁頭會來回跑，反而都變慢。
+    fn next(&mut self) -> Option<PathBuf> {
+        for urgent in [true, false] {
+            let mut i = 0;
+            while let Some(p) = self.line(urgent).get(i).cloned() {
+                if !self.slots.get(&p).is_some_and(|s| s.busy && s.run.is_none()) {
+                    // 已經不需要，或已經有人在算
+                    self.line(urgent).remove(i);
+                    continue;
+                }
+                let disk = self.disk(&p);
+                if self.running.len() < WORKERS && !self.disk_busy(disk) {
+                    self.line(urgent).remove(i);
+                    self.running.push((p.clone(), disk));
+                    return Some(p);
+                }
+                i += 1;
+            }
+        }
+        None
+    }
+
+    /// 預覽要的 `p` 剛排進來：被清單要的擋住時（同一顆機械硬碟正在算別的，或兩條都在忙），請那個先讓位。
+    fn make_way(&mut self, p: &Path) {
+        let disk = self.disk(p);
+        let same_disk = self.disk_busy(disk);
+        if !same_disk && self.running.len() < WORKERS {
+            return;
+        }
+        let victim = self
+            .running
+            .iter()
+            .filter(|r| !same_disk || r.1 == disk)
+            .find_map(|r| self.slots.get(&r.0).filter(|s| !s.urgent).and_then(|s| s.run.clone()));
+        if let Some(run) = victim {
+            run.halt(true);
+        }
+    }
+
+    /// 預覽不再需要 `p`。清單也要的話改回一般順序，否則停下來。
+    fn forget(&mut self, p: &Path) {
+        let Some(v) = self.slots.get_mut(p).filter(|v| v.urgent) else { return };
+        v.urgent = false;
+        if !v.busy {
+            return;
+        }
+        let (listed, run, value) = (v.listed, v.run.clone(), v.value);
+        if listed {
+            if let Some(i) = self.urgent.iter().position(|q| q == p) {
+                self.urgent.remove(i);
+                self.queue.push_back(p.to_path_buf());
+            }
+            return;
+        }
+        if let Some(r) = run {
+            r.halt(false);
+        }
+        self.urgent.retain(|q| q != p);
+        match value {
+            // 留著舊的數字，但下次要時重算
+            Some(_) => {
+                if let Some(v) = self.slots.get_mut(p) {
+                    (v.busy, v.run) = (false, None);
+                    v.at = Instant::now().checked_sub(STALE_MAX).unwrap_or_else(Instant::now);
+                }
+            }
+            None => _ = self.slots.remove(p),
+        }
+    }
 }
 
 struct SizeShared {
-    state: Mutex<SizeState>,
+    state: Mutex<Board>,
     wake: Condvar,
     /// 換資料夾時加一，讓還在算的停下來
     generation: AtomicU64,
     /// 省電中：只顯示算好的，不重算也不算新的
     hold: AtomicBool,
+    started: OnceLock<()>,
+    ctx: Context,
+}
+
+impl SizeShared {
+    /// `urgent`：快速預覽要的，排在清單前面。
+    fn ask(self: &Arc<Self>, p: &Path, urgent: bool) -> SizeState {
+        let held = self.hold.load(Ordering::Relaxed);
+        let mut s = lock(&self.state);
+        if let Some(v) = s.slots.get_mut(p)
+            && (v.busy || held || v.at.elapsed() < stale_after(v.took))
+        {
+            if v.busy && !urgent {
+                v.listed = true;
+            }
+            let promote = v.busy && urgent && !v.urgent;
+            if promote {
+                v.urgent = true;
+            }
+            let waiting = v.run.is_none();
+            let state = match (v.value, &v.run) {
+                (Some(t), _) => SizeState::Ready(t),
+                _ if v.link => SizeState::Link,
+                (None, Some(r)) => SizeState::Counting(r.so_far()),
+                (None, None) if held && !v.busy => SizeState::Held,
+                (None, None) => SizeState::Waiting,
+            };
+            if promote && waiting {
+                if let Some(i) = s.queue.iter().position(|q| q == p) {
+                    s.queue.remove(i);
+                }
+                s.urgent.push_front(p.to_path_buf());
+                s.make_way(p);
+                drop(s);
+                self.wake.notify_all();
+            }
+            return state;
+        }
+        if !allowed(p) {
+            return SizeState::Skipped;
+        }
+        if held {
+            return SizeState::Held;
+        }
+        let (value, took) = s.slots.get(p).map_or((None, Duration::ZERO), |v| (v.value, v.took));
+        s.slots.insert(p.to_path_buf(), Slot::asked(value, took, urgent));
+        if urgent {
+            s.urgent.push_front(p.to_path_buf());
+            s.make_way(p);
+        } else {
+            s.queue.push_back(p.to_path_buf());
+        }
+        drop(s);
+        self.started.get_or_init(|| {
+            for _ in 0..WORKERS {
+                let sh = self.clone();
+                std::thread::spawn(move || size_worker(&sh));
+            }
+        });
+        self.wake.notify_all();
+        value.map_or(SizeState::Waiting, SizeState::Ready)
+    }
 }
 
 /// 資料夾大小的快取與背景計算。
 pub struct Sizes {
     shared: Arc<SizeShared>,
-    started: OnceLock<()>,
-    ctx: Context,
 }
 
 const STALE: Duration = Duration::from_secs(60);
@@ -133,33 +376,23 @@ impl Sizes {
             wake: Condvar::new(),
             generation: AtomicU64::new(0),
             hold: AtomicBool::new(false),
+            started: OnceLock::new(),
+            ctx: ctx.clone(),
         };
-        Sizes { shared: Arc::new(shared), started: OnceLock::new(), ctx: ctx.clone() }
+        Sizes { shared: Arc::new(shared) }
     }
 
     /// 還沒算好時回傳 None，並排進背景工作。只對看得到的項目呼叫。
     pub fn get(&self, p: &Path) -> Option<Total> {
-        let mut s = lock(&self.shared.state);
-        if let Some(v) = s.slots.get(p)
-            && (v.busy || v.at.elapsed() < stale_after(v.took) || self.shared.hold.load(Ordering::Relaxed))
-        {
-            return v.value;
+        match self.shared.ask(p, false) {
+            SizeState::Ready(t) => Some(t),
+            _ => None,
         }
-        if !allowed(p) || self.shared.hold.load(Ordering::Relaxed) {
-            return None;
-        }
-        let (value, took) = s.slots.get(p).map_or((None, Duration::ZERO), |v| (v.value, v.took));
-        s.slots.insert(p.to_path_buf(), Slot { value, at: Instant::now(), busy: true, took });
-        s.queue.push_back(p.to_path_buf());
-        drop(s);
-        self.started.get_or_init(|| {
-            for _ in 0..2 {
-                let (sh, ctx) = (self.shared.clone(), self.ctx.clone());
-                std::thread::spawn(move || size_worker(&sh, &ctx));
-            }
-        });
-        self.shared.wake.notify_one();
-        value
+    }
+
+    /// 快速預覽正在看 `p`：排到清單前面。丟掉回傳值就表示不再需要，只有預覽要的計算會停下來。
+    pub fn watch(&self, p: &Path) -> Watch {
+        Watch { shared: self.shared.clone(), path: p.to_path_buf() }
     }
 
     /// 離開資料夾：放棄還沒算完的。
@@ -167,6 +400,7 @@ impl Sizes {
         self.shared.generation.fetch_add(1, Ordering::Relaxed);
         let mut s = lock(&self.shared.state);
         s.queue.clear();
+        s.urgent.clear();
         s.slots.retain(|_, v| !v.busy);
     }
 
@@ -186,30 +420,134 @@ impl Sizes {
     }
 }
 
-fn size_worker(sh: &SizeShared, ctx: &Context) {
+/// 快速預覽正在看的資料夾，見 `Sizes::watch`。
+pub struct Watch {
+    shared: Arc<SizeShared>,
+    path: PathBuf,
+}
+
+impl Watch {
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    pub fn state(&self) -> SizeState {
+        self.shared.ask(&self.path, true)
+    }
+}
+
+impl Drop for Watch {
+    fn drop(&mut self) {
+        lock(&self.shared.state).forget(&self.path);
+    }
+}
+
+fn size_worker(sh: &SizeShared) {
     loop {
-        let (p, generation) = {
+        let (p, run, generation) = {
             let mut s = lock(&sh.state);
             loop {
-                if let Some(p) = s.queue.pop_front() {
-                    break (p, sh.generation.load(Ordering::Relaxed));
+                if let Some(p) = s.next() {
+                    let run = Arc::new(Run::default());
+                    if let Some(v) = s.slots.get_mut(&p) {
+                        v.run = Some(run.clone());
+                    }
+                    break (p, run, sh.generation.load(Ordering::Relaxed));
                 }
                 s = sh.wake.wait(s).unwrap_or_else(|e| e.into_inner());
             }
         };
         let start = Instant::now();
-        let t = total(&p, || sh.generation.load(Ordering::Relaxed) == generation);
+        // 一律不跟進捷徑連結：C:\ 裡指向另一顆硬碟的連結，也會讓那顆硬碟跟著轉
+        let link = fs::symlink_metadata(&p).is_ok_and(|m| m.file_type().is_symlink());
+        let t = if link {
+            None
+        } else {
+            total(&p, &run, || sh.generation.load(Ordering::Relaxed) == generation && !run.stopped())
+        };
         let took = start.elapsed();
+        let bumped = run.bumped.load(Ordering::SeqCst) && sh.generation.load(Ordering::Relaxed) == generation;
         let mut s = lock(&sh.state);
+        s.running.retain(|r| r.0 != p);
         if s.slots.len() > 20_000 {
             s.slots.retain(|_, v| v.busy);
         }
-        if let (Some(t), Some(v)) = (t, s.slots.get_mut(&p)) {
-            *v = Slot { value: Some(t), at: Instant::now(), busy: false, took };
+        let mine = s.slots.get(&p).is_some_and(|v| v.run.as_ref().is_some_and(|r| Arc::ptr_eq(r, &run)));
+        if mine && (link || t.is_some()) {
+            let v = Slot { value: t, at: Instant::now(), busy: false, took, urgent: false, listed: false, link, run: None };
+            s.slots.insert(p, v);
+        } else if mine && bumped {
+            // 讓位給預覽，等一下從頭再算（剛讀過的部分在系統快取裡，第二次快很多）
+            let urgent = s.slots.get_mut(&p).map(|v| {
+                v.run = None;
+                v.urgent
+            });
+            if urgent == Some(true) { s.urgent.push_back(p) } else { s.queue.push_front(p) }
+        } else if mine {
+            match s.slots.get(&p).and_then(|v| v.value) {
+                Some(_) => s.slots.get_mut(&p).into_iter().for_each(|v| (v.busy, v.run) = (false, None)),
+                None => _ = s.slots.remove(&p),
+            }
         }
         drop(s);
+        sh.wake.notify_all();
         // 一次完成很多個小資料夾時，不必每個都重畫
-        ctx.request_repaint_after(Duration::from_millis(60));
+        sh.ctx.request_repaint_after(Duration::from_millis(60));
+    }
+}
+
+/// 磁碟機在機械硬碟上的話回傳硬碟編號（同一顆硬碟一次只算一個資料夾）；SSD 和查不到的是 None。
+fn spinning_disk(letter: char) -> Option<u32> {
+    use windows::Win32::Foundation::CloseHandle;
+    use windows::Win32::Storage::FileSystem::{
+        CreateFileW, FILE_FLAGS_AND_ATTRIBUTES, FILE_SHARE_READ, FILE_SHARE_WRITE, IOCTL_VOLUME_GET_VOLUME_DISK_EXTENTS,
+        OPEN_EXISTING,
+    };
+    use windows::Win32::System::IO::DeviceIoControl;
+    use windows::Win32::System::Ioctl::{
+        DEVICE_SEEK_PENALTY_DESCRIPTOR, IOCTL_STORAGE_QUERY_PROPERTY, PropertyStandardQuery, STORAGE_PROPERTY_QUERY,
+        StorageDeviceSeekPenaltyProperty, VOLUME_DISK_EXTENTS,
+    };
+    unsafe {
+        // 不要求任何存取權：只問裝置資訊，不必系統管理員，也不會讓硬碟轉起來
+        let name = windows::core::HSTRING::from(format!(r"\\.\{letter}:"));
+        let share = FILE_SHARE_READ | FILE_SHARE_WRITE;
+        let h = CreateFileW(&name, 0, share, None, OPEN_EXISTING, FILE_FLAGS_AND_ATTRIBUTES(0), None).ok()?;
+        let q = STORAGE_PROPERTY_QUERY {
+            PropertyId: StorageDeviceSeekPenaltyProperty,
+            QueryType: PropertyStandardQuery,
+            ..Default::default()
+        };
+        let mut seek = DEVICE_SEEK_PENALTY_DESCRIPTOR::default();
+        let mut n = 0u32;
+        let (q_at, q_len) = ((&raw const q).cast(), size_of_val(&q) as u32);
+        let asked = DeviceIoControl(
+            h,
+            IOCTL_STORAGE_QUERY_PROPERTY,
+            Some(q_at),
+            q_len,
+            Some((&raw mut seek).cast()),
+            size_of_val(&seek) as u32,
+            Some(&mut n),
+            None,
+        );
+        let r = (asked.is_ok() && seek.IncursSeekPenalty != 0).then(|| {
+            let mut ext = VOLUME_DISK_EXTENTS::default();
+            let got = DeviceIoControl(
+                h,
+                IOCTL_VOLUME_GET_VOLUME_DISK_EXTENTS,
+                None,
+                0,
+                Some((&raw mut ext).cast()),
+                size_of_val(&ext) as u32,
+                Some(&mut n),
+                None,
+            );
+            // 跨好幾顆硬碟的磁碟區查不出單一編號，就當作自己一顆
+            if got.is_ok() && ext.NumberOfDiskExtents == 1 { ext.Extents[0].DiskNumber } else { 0x1_0000 + letter as u32 }
+        });
+        let _ = CloseHandle(h);
+        r
     }
 }
 
@@ -419,10 +757,163 @@ mod tests {
         let dir = std::env::temp_dir();
         sizes.hold(true);
         assert_eq!(sizes.get(&dir), None);
-        assert!(lock(&sizes.shared.state).queue.is_empty() && sizes.started.get().is_none());
+        // 預覽要能說出「省電中」，而不是一直說正在計算
+        assert_eq!(sizes.watch(&dir).state(), SizeState::Held);
+        assert!(lock(&sizes.shared.state).queue.is_empty() && sizes.shared.started.get().is_none());
         sizes.hold(false);
         assert_eq!(sizes.get(&dir), None);
         assert!(lock(&sizes.shared.state).slots.contains_key(&dir));
+    }
+
+    fn board(disks: &[(char, Option<u32>)]) -> Board {
+        let mut b = Board::default();
+        b.disks.extend(disks.iter().copied());
+        b
+    }
+
+    /// 與 `SizeShared::ask` 排隊的方式相同，但不開執行緒
+    fn ask(b: &mut Board, p: &str, urgent: bool) {
+        let p = PathBuf::from(p);
+        b.slots.insert(p.clone(), Slot::asked(None, Duration::ZERO, urgent));
+        if urgent {
+            b.urgent.push_front(p.clone());
+            b.make_way(&p);
+        } else {
+            b.queue.push_back(p);
+        }
+    }
+
+    /// 像工作執行緒那樣拿下一個開始算
+    fn start(b: &mut Board) -> Option<String> {
+        let p = b.next()?;
+        b.slots.get_mut(&p).unwrap().run = Some(Arc::new(Run::default()));
+        Some(p.to_string_lossy().into_owned())
+    }
+
+    fn run_of(b: &Board, p: &str) -> Arc<Run> {
+        b.slots[Path::new(p)].run.clone().unwrap()
+    }
+
+    /// 像工作執行緒那樣收尾：讓位的重新排隊
+    fn finish(b: &mut Board, p: &str) {
+        b.running.retain(|r| r.0 != Path::new(p));
+        let v = b.slots.get_mut(Path::new(p)).unwrap();
+        let bumped = v.run.take().unwrap().bumped.load(Ordering::SeqCst);
+        if bumped {
+            b.queue.push_front(p.into());
+        } else {
+            b.slots.remove(Path::new(p));
+        }
+    }
+
+    #[test]
+    fn one_folder_at_a_time_per_spinning_disk() {
+        // D: 和 E: 是同一顆機械硬碟的兩個磁碟區，C: 是 SSD
+        let mut b = board(&[('D', Some(1)), ('E', Some(1)), ('C', None)]);
+        for p in [r"D:\a", r"E:\b", r"C:\c", r"C:\d"] {
+            ask(&mut b, p, false);
+        }
+        assert_eq!(start(&mut b).as_deref(), Some(r"D:\a"));
+        // E:\b 要等同一顆硬碟上的 D:\a；SSD 上的可以一起算
+        assert_eq!(start(&mut b).as_deref(), Some(r"C:\c"));
+        assert_eq!(start(&mut b), None, "兩條都在忙");
+        finish(&mut b, r"D:\a");
+        assert_eq!(start(&mut b).as_deref(), Some(r"E:\b"));
+        finish(&mut b, r"C:\c");
+        assert_eq!(start(&mut b).as_deref(), Some(r"C:\d"));
+    }
+
+    #[test]
+    fn preview_goes_first_and_list_work_steps_aside() {
+        let mut b = board(&[('D', Some(1))]);
+        ask(&mut b, r"D:\big", false);
+        ask(&mut b, r"D:\other", false);
+        assert_eq!(start(&mut b).as_deref(), Some(r"D:\big"));
+        let big = run_of(&b, r"D:\big");
+        // 預覽要同一顆硬碟上的資料夾：正在算的清單項目先停下來讓位
+        ask(&mut b, r"D:\small", true);
+        assert!(big.stopped() && big.bumped.load(Ordering::SeqCst));
+        assert_eq!(start(&mut b), None, "停下來之前硬碟還在忙");
+        finish(&mut b, r"D:\big");
+        assert_eq!(start(&mut b).as_deref(), Some(r"D:\small"));
+        // 讓位的排回最前面，預覽的算完就輪到它
+        finish(&mut b, r"D:\small");
+        assert_eq!(start(&mut b).as_deref(), Some(r"D:\big"));
+
+        // SSD：還有空的執行緒就不必讓位；兩條都忙時才請清單的讓
+        let mut b = board(&[('C', None)]);
+        ask(&mut b, r"C:\list", false);
+        assert_eq!(start(&mut b).as_deref(), Some(r"C:\list"));
+        ask(&mut b, r"C:\p", true);
+        assert!(!run_of(&b, r"C:\list").stopped());
+        assert_eq!(start(&mut b).as_deref(), Some(r"C:\p"));
+        ask(&mut b, r"C:\q", true);
+        assert!(run_of(&b, r"C:\list").stopped(), "清單的讓位");
+        assert!(!run_of(&b, r"C:\p").stopped(), "預覽的不互相搶");
+    }
+
+    #[test]
+    fn preview_only_work_stops_when_the_preview_moves_on() {
+        let mut b = board(&[('D', Some(1))]);
+        ask(&mut b, r"D:\p", true);
+        assert_eq!(start(&mut b).as_deref(), Some(r"D:\p"));
+        let run = run_of(&b, r"D:\p");
+        b.forget(Path::new(r"D:\p"));
+        assert!(run.stopped() && !run.bumped.load(Ordering::SeqCst));
+        assert!(!b.slots.contains_key(Path::new(r"D:\p")));
+
+        // 清單也要的不停，只是不再優先
+        ask(&mut b, r"D:\q", true);
+        b.slots.get_mut(Path::new(r"D:\q")).unwrap().listed = true;
+        b.forget(Path::new(r"D:\q"));
+        assert!(b.urgent.is_empty() && b.queue.contains(&PathBuf::from(r"D:\q")));
+        assert!(b.slots[Path::new(r"D:\q")].busy);
+    }
+
+    /// 等背景算完
+    fn settled(w: &Watch) -> SizeState {
+        for _ in 0..200 {
+            match w.state() {
+                SizeState::Waiting | SizeState::Counting(_) => std::thread::sleep(Duration::from_millis(25)),
+                s => return s,
+            }
+        }
+        panic!("算不完：{}", w.path().display());
+    }
+
+    #[test]
+    fn links_are_not_followed() {
+        let d = std::env::temp_dir().join(format!("explorer-scan-link-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&d);
+        fs::create_dir_all(d.join("real")).unwrap();
+        fs::write(d.join("real/x.bin"), vec![1u8; 1000]).unwrap();
+        // junction 不需要系統管理員或開發人員模式
+        let made = std::process::Command::new("cmd")
+            .args(["/c", "mklink", "/J"])
+            .arg(d.join("link"))
+            .arg(d.join("real"))
+            .output()
+            .unwrap();
+        assert!(made.status.success(), "{}", String::from_utf8_lossy(&made.stderr));
+
+        let sizes = Sizes::new(&Context::default());
+        assert_eq!(settled(&sizes.watch(&d.join("link"))), SizeState::Link);
+        let one = Total { bytes: 1000, files: 1, dirs: 0 };
+        assert_eq!(settled(&sizes.watch(&d.join("real"))), SizeState::Ready(one));
+        // 上一層也不把連結裡的算進去
+        assert_eq!(settled(&sizes.watch(&d)), SizeState::Ready(Total { dirs: 1, ..one }));
+        fs::remove_dir(d.join("link")).unwrap();
+        fs::remove_dir_all(&d).unwrap();
+    }
+
+    #[test]
+    fn disk_kind_can_be_asked_without_admin() {
+        // 結果看機器，只確認問得到也不會當掉；不存在的磁碟機回答 None
+        let _ = spinning_disk('C');
+        let used = unsafe { windows::Win32::Storage::FileSystem::GetLogicalDrives() };
+        if let Some(free) = (0..26).rev().find(|i| used & (1 << i) == 0) {
+            assert_eq!(spinning_disk((b'A' + free as u8) as char), None);
+        }
     }
 
     #[test]
@@ -443,9 +934,11 @@ mod tests {
         fs::write(d.join("a/empty1"), "").unwrap();
         fs::write(d.join("a/empty2"), "").unwrap();
 
-        let t = total(&d, || true).unwrap();
+        let run = Run::default();
+        let t = total(&d, &run, || true).unwrap();
         assert_eq!((t.bytes, t.files, t.dirs), (3 * (300 << 10) + 3, 8, 2));
-        assert_eq!(total(&d, || false), None);
+        assert_eq!(run.so_far(), t, "進度最後就是結果");
+        assert_eq!(total(&d, &Run::default(), || false), None);
 
         let p = Progress::default();
         let n = tree(&d, &p);

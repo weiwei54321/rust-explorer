@@ -23,12 +23,17 @@ const PIXEL_LIMIT: u64 = 1 << 30;
 
 /// 長邊超過 `max` 就縮小。在背景執行緒呼叫。
 pub fn load(p: &Path, max: u32) -> Option<Picture> {
+    load_until(p, max, &|| false)
+}
+
+/// 同 `load`，但 `stop` 回傳 true 時放棄（GIF 在格與格之間檢查）。
+pub fn load_until(p: &Path, max: u32, stop: &dyn Fn() -> bool) -> Option<Picture> {
     unsafe {
         let r = CoInitializeEx(None, COINIT_MULTITHREADED);
-        if r.is_err() && r != RPC_E_CHANGED_MODE {
+        if r.is_err() && r != RPC_E_CHANGED_MODE || stop() {
             return None;
         }
-        decode(p, max).ok()
+        decode(p, max, stop).ok()
     }
 }
 
@@ -40,13 +45,13 @@ pub(super) unsafe fn number(r: &IWICMetadataQueryReader, name: PCWSTR) -> Option
     }
 }
 
-unsafe fn decode(p: &Path, max: u32) -> Result<Picture> {
+unsafe fn decode(p: &Path, max: u32, stop: &dyn Fn() -> bool) -> Result<Picture> {
     unsafe {
         let wic: IWICImagingFactory = CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER)?;
         let dec = wic.CreateDecoderFromFilename(&HSTRING::from(p), None, GENERIC_READ, WICDecodeMetadataCacheOnDemand)?;
         let n = dec.GetFrameCount()?;
         if n > 1 && dec.GetContainerFormat()? == GUID_ContainerFormatGif {
-            return gif(&wic, &dec, n, max);
+            return gif(&wic, &dec, n, max, stop);
         }
         let f = dec.GetFrame(0)?;
         let turn = f
@@ -80,14 +85,28 @@ pub(super) unsafe fn pixels(wic: &IWICImagingFactory, src: &IWICBitmapSource, ma
         let c = wic.CreateFormatConverter()?;
         c.Initialize(&src, &GUID_WICPixelFormat32bppPRGBA, WICBitmapDitherTypeNone, None, 0.0, WICBitmapPaletteTypeCustom)?;
         // 記憶體不夠時回報失敗；直接用 vec! 會讓整個程式結束
-        let n = w as usize * h as usize * 4;
-        let mut b = Vec::new();
-        b.try_reserve_exact(n).map_err(|_| E_OUTOFMEMORY)?;
-        b.resize(n, 0u8);
-        c.CopyPixels(std::ptr::null(), w * 4, &mut b)?;
-        let px = b.as_chunks::<4>().0.iter().map(|&[r, g, b, a]| Color32::from_rgba_premultiplied(r, g, b, a)).collect();
+        let n = w as usize * h as usize;
+        let mut px = try_filled(n)?;
+        // Color32 就是預乘過的 RGBA 四個位元組，與 32bppPRGBA 相同：直接解進去，不必再複製一份
+        let bytes = std::slice::from_raw_parts_mut(px.as_mut_ptr().cast::<u8>(), n * 4);
+        c.CopyPixels(std::ptr::null(), w * 4, bytes)?;
         Ok(ColorImage::new([w as usize, h as usize], px))
     }
+}
+
+/// 記憶體不夠時回報 E_OUTOFMEMORY，而不是讓整個程式結束。
+fn try_filled(n: usize) -> Result<Vec<Color32>> {
+    let mut v = Vec::new();
+    v.try_reserve_exact(n).map_err(|_| E_OUTOFMEMORY)?;
+    v.resize(n, Color32::TRANSPARENT);
+    Ok(v)
+}
+
+fn try_copy(src: &[Color32]) -> Result<Vec<Color32>> {
+    let mut v = Vec::new();
+    v.try_reserve_exact(src.len()).map_err(|_| E_OUTOFMEMORY)?;
+    v.extend_from_slice(src);
+    Ok(v)
 }
 
 /// 依 EXIF 方向轉正。
@@ -96,9 +115,13 @@ pub(super) fn turned(img: ColorImage, turn: u32) -> ColorImage {
         return img;
     }
     let [w, h] = img.resolution();
+    let mut out = Vec::new();
+    // 記憶體不夠時寧可不轉正，也不要讓程式結束
+    if out.try_reserve_exact(w * h).is_err() {
+        return img;
+    }
     let src = img.pixels();
     let (nw, nh) = if turn >= 5 { (h, w) } else { (w, h) };
-    let mut out = Vec::with_capacity(src.len());
     for y in 0..nh {
         for x in 0..nw {
             let (sx, sy) = match turn {
@@ -117,7 +140,7 @@ pub(super) fn turned(img: ColorImage, turn: u32) -> ColorImage {
 }
 
 /// GIF 的每一格只存變動的部分，要疊在前一格上。
-unsafe fn gif(wic: &IWICImagingFactory, dec: &IWICBitmapDecoder, n: u32, max: u32) -> Result<Picture> {
+unsafe fn gif(wic: &IWICImagingFactory, dec: &IWICBitmapDecoder, n: u32, max: u32, stop: &dyn Fn() -> bool) -> Result<Picture> {
     unsafe {
         let screen = dec.GetMetadataQueryReader()?;
         let first = dec.GetFrame(0)?;
@@ -130,11 +153,14 @@ unsafe fn gif(wic: &IWICImagingFactory, dec: &IWICBitmapDecoder, n: u32, max: u3
             // 大到顯示卡放不下的 GIF 很罕見，只顯示第一格
             return Ok(Picture { frames: vec![(pixels(wic, &first.cast()?, max)?, 0.0)], size });
         }
-        let mut canvas = vec![Color32::TRANSPARENT; w * h];
+        let mut canvas = try_filled(w * h)?;
         let mut frames = vec![];
         for i in 0..n {
             if (i as usize + 1) * w * h * 4 > ANIMATION_LIMIT {
                 break;
+            }
+            if stop() {
+                return Err(E_FAIL.into());
             }
             let Ok(f) = dec.GetFrame(i) else { break };
             let q = f.GetMetadataQueryReader().ok();
@@ -147,7 +173,12 @@ unsafe fn gif(wic: &IWICImagingFactory, dec: &IWICBitmapDecoder, n: u32, max: u3
                 break;
             }
             let Ok(img) = pixels(wic, &f.cast()?, u32::MAX) else { break };
-            let before = (disposal == 3).then(|| canvas.clone());
+            let before = if disposal == 3 {
+                let Ok(b) = try_copy(&canvas) else { break };
+                Some(b)
+            } else {
+                None
+            };
             let [iw, ih] = img.resolution();
             let area = |x: usize, y: usize| (left + x < w && top + y < h).then(|| (top + y) * w + left + x);
             for y in 0..ih {
@@ -162,7 +193,8 @@ unsafe fn gif(wic: &IWICImagingFactory, dec: &IWICBitmapDecoder, n: u32, max: u3
             }
             // 瀏覽器把過短的停留時間當成 0.1 秒
             let secs = if delay < 2 { 0.1 } else { delay as f64 / 100.0 };
-            frames.push((ColorImage::new([w, h], canvas.clone()), secs));
+            let Ok(copy) = try_copy(&canvas) else { break };
+            frames.push((ColorImage::new([w, h], copy), secs));
             match (disposal, before) {
                 (2, _) => (0..ih).flat_map(|y| (0..iw).map(move |x| (x, y))).for_each(|(x, y)| {
                     if let Some(at) = area(x, y) {
@@ -197,6 +229,15 @@ mod tests {
         // 6 = 順時針轉 90 度：左邊的跑到上面
         assert_eq!(t(6), ([1, 2], vec![Color32::RED, Color32::BLUE]));
         assert_eq!(t(8), ([1, 2], vec![Color32::BLUE, Color32::RED]));
+    }
+
+    #[test]
+    fn color32_is_premultiplied_rgba_bytes() {
+        // `pixels` 直接把 32bppPRGBA 解進 Color32 陣列，靠的就是這個排列
+        // 對齊是 4，比位元組嚴格，當成位元組陣列來寫沒有問題
+        assert_eq!(size_of::<Color32>(), 4);
+        let c = Color32::from_rgba_premultiplied(1, 2, 3, 4);
+        assert_eq!(unsafe { std::mem::transmute::<Color32, [u8; 4]>(c) }, [1, 2, 3, 4]);
     }
 
     /// 宣稱有 65535×65535 的損毀檔案不能吃光記憶體。

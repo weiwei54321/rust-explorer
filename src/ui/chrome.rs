@@ -1494,11 +1494,52 @@ fn shelf_button(ui: &Ui, bar: Rect, right: f32, id: Id, st: &mut AppState, out: 
         ui.painter().text(pos2(r.left() + 22.0, r.center().y), Align2::LEFT_CENTER, &label, theme::small(), c);
     }
     shelf_drop(&resp, r, out);
+    shelf_drag(ui, out);
     if let Some(panel) = menu::dropdown(&resp, 320.0, |ui| shelf_menu(ui, st, out)) {
         shelf_drop(&panel, panel.rect, out);
     }
     tip(resp, tr!("暫存籃：把檔案拖到這裡，或在檔案上按右鍵加入"));
     r.left() - 2.0
+}
+
+fn shelf_drag_id() -> Id {
+    Id::unique("shelf_drag")
+}
+
+/// 從暫存籃拖出來的檔案：在游標旁顯示名稱；離開視窗就改用系統的拖放，可以放到其他程式。
+/// 放到資料夾或檔案清單上，由那些地方自己處理。
+fn shelf_drag(ui: &Ui, out: &mut Vec<Action>) {
+    let ctx = ui.ctx();
+    if !ctx.data(|d| d.get_temp::<bool>(shelf_drag_id())).unwrap_or(false) {
+        return;
+    }
+    let Some(paths) = egui::DragAndDrop::payload::<Vec<std::path::PathBuf>>(ctx) else {
+        ctx.data_mut(|d| d.remove::<bool>(shelf_drag_id()));
+        return;
+    };
+    if ctx.input(|i| i.pointer.any_released()) {
+        return;
+    }
+    let gone = crate::backend::drop::leaving(ctx);
+    let Some(pos) = ctx.pointer_latest_pos().filter(|p| !gone && ctx.content_rect().contains(*p)) else {
+        egui::DragAndDrop::clear_payload(ctx);
+        ctx.stop_dragging();
+        ctx.data_mut(|d| d.remove::<bool>(shelf_drag_id()));
+        out.push(Action::DragOut(paths.to_vec()));
+        return;
+    };
+    let name = paths.first().and_then(|p| p.file_name()).map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+    egui::Area::new(shelf_drag_id().with("ghost"))
+        .order(egui::Order::Tooltip)
+        .interactable(false)
+        .fixed_pos(pos + vec2(14.0, 14.0))
+        .show(ctx, |ui| {
+            Frame::popup(ui.style()).inner_margin(Margin::symmetric(8, 6)).corner_radius(4.0).show(ui, |ui| {
+                ui.set_max_width(320.0);
+                ui.add(egui::Label::new(name).truncate());
+            });
+        });
+    ctx.request_repaint();
 }
 
 /// 按鈕和打開的面板都可以放檔案進來。
@@ -1538,9 +1579,20 @@ fn shelf_menu(ui: &mut Ui, st: &mut AppState, out: &mut Vec<Action>) {
         let ext = p.extension().map(|e| e.to_string_lossy().to_lowercase());
         let tex = st.icons.get(&ext.map_or(IconKey::Folder, IconKey::Ext), px);
         let name = p.file_name().map_or_else(|| p.display().to_string(), |n| n.to_string_lossy().into_owned());
-        let resp = menu::item(ui, Item::new(Pic::Tex(tex, g::FILE), &name).keys(tr!("移除")));
-        if resp.on_hover_text(p.display().to_string()).clicked() {
+        let (resp, remove) = menu::item_with_button(ui, Item::new(Pic::Tex(tex, g::FILE), &name).draggable(), tr!("移除"));
+        if remove.clicked() {
             out.push(Action::ShelfRemove(p.clone()));
+        }
+        let resp = resp.on_hover_text(p.display().to_string());
+        if resp.double_clicked() {
+            out.push(Action::Open(vec![p.clone()]));
+            ui.close();
+        }
+        if resp.drag_started_by(PointerButton::Primary) {
+            // 收起面板，底下的資料夾才放得到；拖出視窗就交給系統，可以放到其他程式
+            egui::DragAndDrop::set_payload(ui.ctx(), vec![p.clone()]);
+            ui.ctx().data_mut(|d| d.insert_temp(shelf_drag_id(), true));
+            ui.close();
         }
     }
     if st.shelf.len() > max {
@@ -1797,11 +1849,12 @@ pub mod menu {
         mark: Mark,
         enabled: bool,
         strong: bool,
+        drag: bool,
     }
 
     impl<'a> Item<'a> {
         pub fn new(pic: Pic, label: &'a str) -> Self {
-            Item { pic, label, keys: "", mark: Mark::None, enabled: true, strong: false }
+            Item { pic, label, keys: "", mark: Mark::None, enabled: true, strong: false, drag: false }
         }
         pub fn keys(mut self, k: &'a str) -> Self {
             self.keys = k;
@@ -1817,6 +1870,11 @@ pub mod menu {
         }
         pub fn strong(mut self, s: bool) -> Self {
             self.strong = s;
+            self
+        }
+        /// 可以拖曳（例如把暫存籃裡的檔案拖出去）
+        pub fn draggable(mut self) -> Self {
+            self.drag = true;
             self
         }
     }
@@ -1848,18 +1906,36 @@ pub mod menu {
     }
 
     pub fn item(ui: &mut Ui, it: Item) -> Response {
-        row(ui, it, false)
+        row(ui, it, false, None).0
     }
 
-    fn row(ui: &mut Ui, it: Item, sub: bool) -> Response {
-        let sense = if it.enabled { Sense::click() } else { Sense::hover() };
+    /// 右邊多一顆小按鈕的項目。回傳（整列, 按鈕）。
+    pub fn item_with_button(ui: &mut Ui, it: Item, button: &str) -> (Response, Response) {
+        let (resp, b) = row(ui, it, false, Some(button));
+        let b = b.unwrap_or_else(|| resp.clone());
+        (resp, b)
+    }
+
+    fn row(ui: &mut Ui, it: Item, sub: bool, button: Option<&str>) -> (Response, Option<Response>) {
+        let sense = match (it.enabled, it.drag) {
+            (false, _) => Sense::hover(),
+            (true, false) => Sense::click(),
+            (true, true) => Sense::click_and_drag(),
+        };
         let (r, resp) = ui.allocate_exact_size(vec2(ui.available_width(), ROW_H), sense);
+        // 按鈕疊在整列上面，後登記的才接得到滑鼠
+        let button = button.map(|label| {
+            let w = text_width(ui, label, theme::small()) + 20.0;
+            let b = Rect::from_min_size(pos2(r.right() - 6.0 - w, r.center().y - 11.0), vec2(w, 22.0));
+            (label, b, ui.interact(b, resp.id.with("button"), if it.enabled { Sense::click() } else { Sense::hover() }))
+        });
         if !ui.is_rect_visible(r) {
-            return resp;
+            return (resp, button.map(|b| b.2));
         }
         let open = sub
             && MenuState::from_ui(ui, |s, _| s.open_item == Some(SubMenu::id_from_widget_id(resp.id)));
-        if it.enabled && (resp.hovered() || resp.has_focus() || open) {
+        let on_button = button.as_ref().is_some_and(|b| b.2.hovered());
+        if it.enabled && (resp.hovered() || resp.has_focus() || open || on_button) {
             let a = if resp.is_pointer_button_down_on() { 10 } else { 16 };
             ui.painter().rect_filled(r.shrink2(vec2(0.0, 1.0)), 4.0, theme::overlay(a));
         }
@@ -1892,6 +1968,19 @@ pub mod menu {
         x += if has_pic || it.mark == Mark::None { 32.0 } else { 4.0 };
 
         let mut right = r.right() - 12.0;
+        if let Some((label, b, br)) = &button {
+            let a = if br.is_pointer_button_down_on() {
+                8
+            } else if br.hovered() || br.has_focus() {
+                28
+            } else {
+                12
+            };
+            ui.painter().rect_filled(*b, 4.0, theme::overlay(a));
+            ui.painter().rect_stroke(*b, 4.0, Stroke::new(1.0, theme::c().menu_line), egui::StrokeKind::Inside);
+            ui.painter().text(b.center(), Align2::CENTER_CENTER, *label, theme::small(), color);
+            right = b.left() - 8.0;
+        }
         if sub {
             glyph_at(ui, pos2(right - 2.0, cy), g::CHEVRON_RIGHT, 9.0, color);
             right -= 16.0;
@@ -1909,11 +1998,12 @@ pub mod menu {
         let galley = ui.painter().layout_job(job);
         let cut = galley.elided;
         ui.painter().galley(pos2(x, cy - galley.size().y / 2.0), galley, color);
-        if cut { resp.on_hover_text(it.label) } else { resp }
+        let resp = if cut { resp.on_hover_text(it.label) } else { resp };
+        (resp, button.map(|b| b.2))
     }
 
     pub fn submenu(ui: &mut Ui, it: Item, width: f32, content: impl FnOnce(&mut Ui)) {
-        let resp = row(ui, it, true);
+        let resp = row(ui, it, true, None).0;
         SubMenu::new().show(ui, &resp, |ui| body(ui, width, content));
     }
 

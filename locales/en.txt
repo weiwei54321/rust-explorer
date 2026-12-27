@@ -948,3 +948,7 @@ GIF 和影片背景先不播放	GIF and video backgrounds don't play
 不重新計算資料夾大小	Don't recalculate folder sizes
 已經算好的照樣顯示，不會為了更新而讀取所有子資料夾	Sizes already calculated still show, but subfolders aren't read again to update them
 正在省電，按一下調整	Saving power. Click to adjust
+{}（還在計算）	{} (still calculating)
+目前找到 {} 個檔案，{} 個資料夾	Found so far: {} files, {} folders
+省電中，不計算資料夾大小	Not calculated while saving power
+這是捷徑連結，不計算大小	This is a link, so its size isn't calculated

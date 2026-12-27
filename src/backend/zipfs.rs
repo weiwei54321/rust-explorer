@@ -372,6 +372,93 @@ pub fn extract_to_temp(file: &Path, wanted: &[PathBuf], read_only: bool) -> Resu
     r
 }
 
+/// 快速預覽解出來的檔案最多留幾個、加起來多大；超過就從最久沒看的刪起。
+const PREVIEW_KEEP: usize = 4;
+const PREVIEW_BYTES: u64 = 400 << 20;
+
+/// 快速預覽解出來的一個檔案
+struct Kept {
+    /// (ZIP 檔, 裡面的項目, ZIP 的修改時間, ZIP 的大小)：ZIP 換過內容就不能再用
+    key: (PathBuf, PathBuf, Option<SystemTime>, u64),
+    dir: PathBuf,
+    file: PathBuf,
+    bytes: u64,
+}
+
+static PREVIEWS: Mutex<Vec<Kept>> = Mutex::new(Vec::new());
+
+/// 把 ZIP 裡的一個檔案解出來給快速預覽看。同一個項目再看一次就直接用上次解的，
+/// 不會每看一次就多一份；`stop` 回傳 true 時放棄（已經換成別的檔案）。
+pub fn preview_copy(zip: &Path, item: &Path, stop: impl Fn() -> bool) -> Result<PathBuf, String> {
+    let m = fs::metadata(zip).map_err(|e| message(&ZipError::Io(e)))?;
+    let key = (zip.to_path_buf(), item.to_path_buf(), m.modified().ok(), m.len());
+    {
+        let mut kept = lock(&PREVIEWS);
+        if let Some(i) = kept.iter().position(|k| k.key == key && k.file.is_file()) {
+            // 移到最後面，表示剛用過
+            let k = kept.remove(i);
+            let file = k.file.clone();
+            kept.push(k);
+            return Ok(file);
+        }
+    }
+    let dir = new_temp().map_err(|e| message(&ZipError::Io(e)))?;
+    let file = match extract(zip, &[item.to_path_buf()], &dir, stop) {
+        Ok(top) if top.first().is_some_and(|f| f.is_file()) => top[0].clone(),
+        r => {
+            let _ = fs::remove_dir_all(&dir);
+            return Err(r.err().unwrap_or_else(|| tr!("壓縮檔裡已經沒有這個項目。").into()));
+        }
+    };
+    ops::mark_of_the_web(zip, &dir);
+    // 開的是副本，改了也不會存回 ZIP：設成唯讀讓編輯器提醒另存新檔
+    if let Ok(m) = fs::metadata(&file) {
+        let mut perm = m.permissions();
+        perm.set_readonly(true);
+        let _ = fs::set_permissions(&file, perm);
+    }
+    let bytes = fs::metadata(&file).map_or(0, |m| m.len());
+    let mut kept = lock(&PREVIEWS);
+    kept.retain(|k| k.key != key);
+    kept.push(Kept { key, dir, file: file.clone(), bytes });
+    while kept.len() > PREVIEW_KEEP || (kept.len() > 1 && kept.iter().map(|k| k.bytes).sum::<u64>() > PREVIEW_BYTES) {
+        let old = kept.remove(0);
+        // 還開著（例如影片）刪不掉的，留給下次啟動時的 `clean_temp`
+        let _ = remove_temp(&old.dir);
+    }
+    Ok(file)
+}
+
+/// 刪掉我們建立的暫存資料夾；唯讀的檔案也一起刪。
+fn remove_temp(dir: &Path) -> std::io::Result<()> {
+    for e in walk(dir) {
+        if let Ok(m) = fs::symlink_metadata(&e)
+            && m.permissions().readonly()
+        {
+            let mut perm = m.permissions();
+            #[allow(clippy::permissions_set_readonly_false)]
+            perm.set_readonly(false);
+            let _ = fs::set_permissions(&e, perm);
+        }
+    }
+    fs::remove_dir_all(dir)
+}
+
+/// 資料夾裡所有的檔案與子資料夾（不跟進連結）
+fn walk(dir: &Path) -> Vec<PathBuf> {
+    let mut out = vec![];
+    let mut todo = vec![dir.to_path_buf()];
+    while let Some(d) = todo.pop() {
+        for e in fs::read_dir(&d).into_iter().flatten().flatten() {
+            if e.file_type().is_ok_and(|t| t.is_dir()) {
+                todo.push(e.path());
+            }
+            out.push(e.path());
+        }
+    }
+    out
+}
+
 /// 清掉幾天前留下的暫存。只動我們自己建立的資料夾；在背景執行緒呼叫。
 pub fn clean_temp() {
     const KEEP: Duration = Duration::from_secs(3 * 24 * 3600);
@@ -379,7 +466,7 @@ pub fn clean_temp() {
     for e in rd.flatten() {
         let old = e.metadata().and_then(|m| m.modified()).is_ok_and(|t| t.elapsed().is_ok_and(|a| a > KEEP));
         if old {
-            let _ = fs::remove_dir_all(e.path());
+            let _ = remove_temp(&e.path());
         }
     }
 }
@@ -486,6 +573,32 @@ mod tests {
         assert!(list(&f, Path::new(""), |_| true).unwrap_err().contains("有效"));
         make(&f, &[("a.txt", b"x")]);
         assert!(extract(&f, &[f.join("a.txt")], &t.0, || true).is_err());
+    }
+
+    #[test]
+    fn preview_copies_are_reused_and_trimmed() {
+        let t = Tmp::new("preview");
+        let f = t.0.join("p.zip");
+        let files: Vec<(String, Vec<u8>)> = (0..=PREVIEW_KEEP + 1).map(|i| (format!("{i}.txt"), format!("內容{i}").into_bytes())).collect();
+        make(&f, &files.iter().map(|(n, b)| (n.as_str(), b.as_slice())).collect::<Vec<_>>());
+        let item = |i: usize| f.join(format!("{i}.txt"));
+        let first = preview_copy(&f, &item(0), || false).unwrap();
+        assert_eq!(fs::read_to_string(&first).unwrap(), "內容0");
+        assert!(fs::metadata(&first).unwrap().permissions().readonly());
+        assert_eq!(preview_copy(&f, &item(0), || false).unwrap(), first, "同一個項目不再解一次");
+        for i in 1..=PREVIEW_KEEP {
+            preview_copy(&f, &item(i), || false).unwrap();
+        }
+        // 最久沒看的連同資料夾刪掉，唯讀的檔案也刪得掉
+        assert!(!first.exists() && !first.parent().unwrap().exists());
+        assert_eq!(lock(&PREVIEWS).len(), PREVIEW_KEEP);
+        // 換成別的檔案了：放棄，也不留下半個資料夾
+        let before = fs::read_dir(temp_root()).unwrap().count();
+        assert!(preview_copy(&f, &item(PREVIEW_KEEP + 1), || true).is_err());
+        assert_eq!(fs::read_dir(temp_root()).unwrap().count(), before);
+        for k in lock(&PREVIEWS).drain(..) {
+            remove_temp(&k.dir).unwrap();
+        }
     }
 
     #[test]
