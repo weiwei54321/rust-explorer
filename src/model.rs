@@ -590,7 +590,7 @@ pub struct AppState {
     pub preview: Option<crate::ui::preview::Preview>,
     pub tags: crate::tags::Tags,
     /// 暫存籃
-    pub shelf: Vec<PathBuf>,
+    pub shelf: crate::shelf::Shelf,
     pub sizes: crate::backend::scan::Sizes,
     pub addons: crate::addons::Addons,
     pub host: Host,

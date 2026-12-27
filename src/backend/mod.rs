@@ -15,6 +15,7 @@ pub mod power;
 pub mod scan;
 pub mod startup;
 pub mod takeover;
+pub mod text;
 pub mod update;
 pub mod video;
 pub mod viewer;

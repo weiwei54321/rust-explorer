@@ -213,8 +213,8 @@ impl App {
                 tool: None,
                 preview: None,
                 tags: crate::tags::Tags::load(),
-                shelf: vec![],
-                sizes: crate::backend::scan::Sizes::new(ctx),
+                shelf: crate::shelf::Shelf::load(),
+                sizes: crate::backend::scan::Sizes::stored(ctx),
                 settings: settings.clone(),
                 addons: Addons::load(),
                 host: Default::default(),
@@ -652,6 +652,7 @@ impl App {
         if !keep {
             self.st.sizes.leave();
         }
+        let content = self.st.settings.plugins.on(Plugin::ContentSearch);
         let t = self.st.tab_mut();
         t.error = None;
         if !keep {
@@ -662,7 +663,7 @@ impl App {
         t.pending = keep.then(Vec::new);
         let needs_list = !matches!(t.location, Location::Home | Location::ThisPc);
         t.loader = match (&t.search_active, needs_list) {
-            (Some(q), _) => Some(listing::search(&t.location, q, ctx)),
+            (Some(q), _) => Some(listing::search(&t.location, q, content, ctx)),
             (None, true) => Some(listing::list(&t.location, ctx)),
             (None, false) => None,
         };
@@ -800,15 +801,8 @@ impl App {
         if !self.st.tags.moved(&moved) {
             self.toast(ctx, not_saved(), true);
         }
-        for (from, to) in &moved {
-            if self.shelf_leaving.remove(from) {
-                self.st.shelf.retain(|p| p != from);
-            }
-            for p in &mut self.st.shelf {
-                if let Some(r) = crate::tags::under(p, from) {
-                    *p = if r.as_os_str().is_empty() { to.clone() } else { to.join(r) };
-                }
-            }
+        if !self.st.shelf.moved(&moved, &mut self.shelf_leaving) {
+            self.toast(ctx, not_saved(), true);
         }
         if events.iter().any(|e| matches!(e, OpEvent::Done { kind: OpKind::Rename | OpKind::Plan | OpKind::Undo | OpKind::Redo, .. })) {
             self.follow_renames(&moved);
@@ -1269,6 +1263,8 @@ impl App {
                 match p {
                     Plugin::QuickLook => self.st.preview = None,
                     Plugin::FolderSize => self.st.sizes.leave(),
+                    // 正在搜尋的話照新的設定重搜
+                    Plugin::ContentSearch if self.st.tab().search_active.is_some() => self.start_load(ctx, false),
                     _ => {}
                 }
             }
@@ -1293,20 +1289,36 @@ impl App {
                 }
             }
             Action::ShelfAdd(paths) => {
-                let mut n = 0;
-                for p in paths {
-                    if p.parent().is_some() && !self.st.shelf.contains(&p) {
-                        self.st.shelf.push(p);
-                        n += 1;
-                    }
-                }
+                // 已載入的項目不必再碰磁碟；網路路徑可能卡住
+                let known: std::collections::HashMap<&Path, bool> =
+                    self.st.tab().entries.iter().map(|e| (e.path.as_path(), e.is_dir())).collect();
+                let items: Vec<(PathBuf, bool)> = paths
+                    .into_iter()
+                    .filter(|p| p.parent().is_some())
+                    .map(|p| {
+                        let dir = known.get(p.as_path()).copied().unwrap_or_else(|| !places::is_remote(&p) && p.is_dir());
+                        (p, dir)
+                    })
+                    .collect();
+                let (n, saved) = self.st.shelf.add(items);
                 let text = if n > 0 { trf!("已把 {} 個項目加入暫存籃", n) } else { tr!("已經在暫存籃裡了").into() };
                 self.toast(ctx, text, false);
+                if !saved {
+                    self.toast(ctx, not_saved(), true);
+                }
             }
-            Action::ShelfRemove(p) => self.st.shelf.retain(|x| *x != p),
-            Action::ShelfClear => self.st.shelf.clear(),
+            Action::ShelfRemove(p) => {
+                if !self.st.shelf.remove(&p) {
+                    self.toast(ctx, not_saved(), true);
+                }
+            }
+            Action::ShelfClear => {
+                if !self.st.shelf.clear() {
+                    self.toast(ctx, not_saved(), true);
+                }
+            }
             Action::ShelfPut { copy } => {
-                let paths = self.st.shelf.clone();
+                let paths = self.st.shelf.paths();
                 if let Some(dest) = self.current_dir()
                     && !paths.is_empty()
                     && (copy || !self.refuse_protected(ctx, &paths))
@@ -1994,6 +2006,7 @@ impl eframe::App for App {
         // 最小化時關閉不會再畫 frame，只有這裡一定會執行
         if raw.viewport().close_requested() {
             self.save_window();
+            self.st.sizes.save();
         }
         #[cfg(debug_assertions)]
         if let Some(d) = &mut self.dev {
@@ -2183,6 +2196,7 @@ impl eframe::App for App {
     }
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        self.st.sizes.save();
         self.st.host.shutdown();
     }
 

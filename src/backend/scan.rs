@@ -160,6 +160,10 @@ impl Run {
 struct Slot {
     value: Option<Total>,
     at: Instant,
+    /// `value` 是什麼時候算好的；存到硬碟用
+    got: Option<SystemTime>,
+    /// 不管多久前算的，下次要時都重算（重新整理、從硬碟讀回的舊數字）
+    old: bool,
     busy: bool,
     /// 上次算了多久
     took: Duration,
@@ -174,8 +178,13 @@ struct Slot {
 }
 
 impl Slot {
-    fn asked(value: Option<Total>, took: Duration, urgent: bool) -> Self {
-        Slot { value, at: Instant::now(), busy: true, took, urgent, listed: !urgent, link: false, run: None }
+    fn asked(value: Option<Total>, took: Duration, got: Option<SystemTime>, urgent: bool) -> Self {
+        let at = Instant::now();
+        Slot { value, at, got, old: false, busy: true, took, urgent, listed: !urgent, link: false, run: None }
+    }
+
+    fn fresh(&self) -> bool {
+        !self.old && self.at.elapsed() < stale_after(self.took)
     }
 }
 
@@ -273,8 +282,7 @@ impl Board {
             // 留著舊的數字，但下次要時重算
             Some(_) => {
                 if let Some(v) = self.slots.get_mut(p) {
-                    (v.busy, v.run) = (false, None);
-                    v.at = Instant::now().checked_sub(STALE_MAX).unwrap_or_else(Instant::now);
+                    (v.busy, v.run, v.old) = (false, None, true);
                 }
             }
             None => _ = self.slots.remove(p),
@@ -291,6 +299,11 @@ struct SizeShared {
     hold: AtomicBool,
     started: OnceLock<()>,
     ctx: Context,
+    /// 算好的存在這裡，下次啟動先顯示；None = 不存（測試）
+    file: Option<PathBuf>,
+    /// 有新算好的還沒存
+    dirty: AtomicBool,
+    saved_at: Mutex<Instant>,
 }
 
 impl SizeShared {
@@ -299,7 +312,7 @@ impl SizeShared {
         let held = self.hold.load(Ordering::Relaxed);
         let mut s = lock(&self.state);
         if let Some(v) = s.slots.get_mut(p)
-            && (v.busy || held || v.at.elapsed() < stale_after(v.took))
+            && (v.busy || held || v.fresh())
         {
             if v.busy && !urgent {
                 v.listed = true;
@@ -333,8 +346,8 @@ impl SizeShared {
         if held {
             return SizeState::Held;
         }
-        let (value, took) = s.slots.get(p).map_or((None, Duration::ZERO), |v| (v.value, v.took));
-        s.slots.insert(p.to_path_buf(), Slot::asked(value, took, urgent));
+        let (value, took, got) = s.slots.get(p).map_or((None, Duration::ZERO, None), |v| (v.value, v.took, v.got));
+        s.slots.insert(p.to_path_buf(), Slot::asked(value, took, got, urgent));
         if urgent {
             s.urgent.push_front(p.to_path_buf());
             s.make_way(p);
@@ -370,16 +383,57 @@ fn stale_after(took: Duration) -> Duration {
 }
 
 impl Sizes {
+    /// 不存到硬碟（測試用）
+    #[cfg(test)]
     pub fn new(ctx: &Context) -> Self {
+        Self::with_file(ctx, None)
+    }
+
+    /// 讀回上次存的大小，之後算好的也存進 `sizes_file()`。
+    pub fn stored(ctx: &Context) -> Self {
+        Self::with_file(ctx, sizes_file())
+    }
+
+    fn with_file(ctx: &Context, file: Option<PathBuf>) -> Self {
+        let mut board = Board::default();
+        if let Some(text) = file.as_deref().and_then(|f| crate::store::read(f).ok().flatten()) {
+            let now = SystemTime::now();
+            for k in parse_kept(&text) {
+                let age = now.duration_since(k.got).unwrap_or_default();
+                let at = Instant::now().checked_sub(age);
+                let slot = Slot {
+                    value: Some(k.total),
+                    at: at.unwrap_or_else(Instant::now),
+                    got: Some(k.got),
+                    // 開機沒多久時算不出那麼早的時間點，就當作舊的
+                    old: at.is_none(),
+                    busy: false,
+                    took: k.took,
+                    urgent: false,
+                    listed: false,
+                    link: false,
+                    run: None,
+                };
+                board.slots.insert(k.path, slot);
+            }
+        }
         let shared = SizeShared {
-            state: Mutex::default(),
+            state: Mutex::new(board),
             wake: Condvar::new(),
             generation: AtomicU64::new(0),
             hold: AtomicBool::new(false),
             started: OnceLock::new(),
             ctx: ctx.clone(),
+            file,
+            dirty: AtomicBool::new(false),
+            saved_at: Mutex::new(Instant::now()),
         };
         Sizes { shared: Arc::new(shared) }
+    }
+
+    /// 把算好的大小存起來（和其他視窗存的合併）。關閉視窗時呼叫；平常背景會定時存。
+    pub fn save(&self) {
+        self.shared.save();
     }
 
     /// 還沒算好時回傳 None，並排進背景工作。只對看得到的項目呼叫。
@@ -415,8 +469,7 @@ impl Sizes {
     /// 使用者要求重新整理：全部重算，但先保留舊值免得畫面閃爍。
     pub fn refresh(&self) {
         self.leave();
-        let old = Instant::now().checked_sub(STALE_MAX).unwrap_or_else(Instant::now);
-        lock(&self.shared.state).slots.values_mut().for_each(|v| v.at = old);
+        lock(&self.shared.state).slots.values_mut().for_each(|v| v.old = true);
     }
 }
 
@@ -474,8 +527,12 @@ fn size_worker(sh: &SizeShared) {
         }
         let mine = s.slots.get(&p).is_some_and(|v| v.run.as_ref().is_some_and(|r| Arc::ptr_eq(r, &run)));
         if mine && (link || t.is_some()) {
-            let v = Slot { value: t, at: Instant::now(), busy: false, took, urgent: false, listed: false, link, run: None };
+            let got = t.map(|_| SystemTime::now());
+            let at = Instant::now();
+            let v =
+                Slot { value: t, at, got, old: false, busy: false, took, urgent: false, listed: false, link, run: None };
             s.slots.insert(p, v);
+            sh.dirty.store(true, Ordering::Relaxed);
         } else if mine && bumped {
             // 讓位給預覽，等一下從頭再算（剛讀過的部分在系統快取裡，第二次快很多）
             let urgent = s.slots.get_mut(&p).map(|v| {
@@ -493,11 +550,97 @@ fn size_worker(sh: &SizeShared) {
         sh.wake.notify_all();
         // 一次完成很多個小資料夾時，不必每個都重畫
         sh.ctx.request_repaint_after(Duration::from_millis(60));
+        // 程式當掉時也不會全部白算
+        if lock(&sh.saved_at).elapsed() > SAVE_EVERY {
+            sh.save();
+        }
+    }
+}
+
+/// 背景最久多久存一次
+const SAVE_EVERY: Duration = Duration::from_secs(120);
+/// 硬碟上最多記幾個資料夾，留最近算的
+const KEEP_SIZES: usize = 10_000;
+
+/// 存在硬碟上的一筆大小
+#[derive(Clone, Debug, PartialEq)]
+struct Kept {
+    path: PathBuf,
+    total: Total,
+    took: Duration,
+    got: SystemTime,
+}
+
+fn sizes_file() -> Option<PathBuf> {
+    let f = crate::settings::file()?;
+    // 測試用的設定檔各自有自己的
+    Some(if std::env::var_os("EXPLORER_CONFIG").is_some() { f.with_extension("sizes.txt") } else { f.with_file_name("sizes.txt") })
+}
+
+/// 一行一筆：「位元組|檔案數|資料夾數|算了幾毫秒|算好的時間（秒）|路徑」。路徑不會有「|」。
+fn parse_kept(text: &str) -> Vec<Kept> {
+    let mut v = vec![];
+    for line in text.lines() {
+        let f: Vec<&str> = line.splitn(6, '|').collect();
+        let [bytes, files, dirs, took, got, path] = f[..] else { continue };
+        let (Ok(bytes), Ok(files), Ok(dirs), Ok(took), Ok(got)) =
+            (bytes.parse(), files.parse(), dirs.parse(), took.parse::<u64>(), got.parse::<u64>())
+        else {
+            continue;
+        };
+        if path.is_empty() {
+            continue;
+        }
+        v.push(Kept {
+            path: path.into(),
+            total: Total { bytes, files, dirs },
+            took: Duration::from_millis(took),
+            got: SystemTime::UNIX_EPOCH + Duration::from_secs(got),
+        });
+    }
+    v
+}
+
+/// 同一個資料夾留最新的，最多 `KEEP_SIZES` 筆。空的也留一個換行，`store` 才分得出不是寫到一半。
+fn kept_text(mut v: Vec<Kept>) -> String {
+    v.sort_by_key(|k| std::cmp::Reverse(k.got));
+    let mut seen = HashSet::new();
+    let mut out = String::new();
+    for k in v.into_iter().filter(|k| seen.insert(k.path.to_string_lossy().to_lowercase())).take(KEEP_SIZES) {
+        let secs = k.got.duration_since(SystemTime::UNIX_EPOCH).map_or(0, |d| d.as_secs());
+        let t = k.total;
+        out += &format!("{}|{}|{}|{}|{}|{}\n", t.bytes, t.files, t.dirs, k.took.as_millis(), secs, k.path.display());
+    }
+    if out.is_empty() { "\n".into() } else { out }
+}
+
+impl SizeShared {
+    fn save(&self) {
+        *lock(&self.saved_at) = Instant::now();
+        let Some(file) = &self.file else { return };
+        if !self.dirty.swap(false, Ordering::Relaxed) {
+            return;
+        }
+        let mine: Vec<Kept> = lock(&self.state)
+            .slots
+            .iter()
+            .filter(|(_, v)| !v.link)
+            .filter_map(|(p, v)| Some(Kept { path: p.clone(), total: v.value?, took: v.took, got: v.got? }))
+            .collect();
+        let merged = |old: Option<&str>| {
+            let mut all = parse_kept(old.unwrap_or_default());
+            all.extend(mine);
+            kept_text(all)
+        };
+        if crate::store::change(file, merged).is_err() {
+            // 下次再試
+            self.dirty.store(true, Ordering::Relaxed);
+        }
     }
 }
 
 /// 磁碟機在機械硬碟上的話回傳硬碟編號（同一顆硬碟一次只算一個資料夾）；SSD 和查不到的是 None。
-fn spinning_disk(letter: char) -> Option<u32> {
+pub(super) fn spinning_disk(letter: char) -> Option<u32> {
     use windows::Win32::Foundation::CloseHandle;
     use windows::Win32::Storage::FileSystem::{
         CreateFileW, FILE_FLAGS_AND_ATTRIBUTES, FILE_SHARE_READ, FILE_SHARE_WRITE, IOCTL_VOLUME_GET_VOLUME_DISK_EXTENTS,
@@ -774,7 +917,7 @@ mod tests {
     /// 與 `SizeShared::ask` 排隊的方式相同，但不開執行緒
     fn ask(b: &mut Board, p: &str, urgent: bool) {
         let p = PathBuf::from(p);
-        b.slots.insert(p.clone(), Slot::asked(None, Duration::ZERO, urgent));
+        b.slots.insert(p.clone(), Slot::asked(None, Duration::ZERO, None, urgent));
         if urgent {
             b.urgent.push_front(p.clone());
             b.make_way(&p);
@@ -879,6 +1022,75 @@ mod tests {
             }
         }
         panic!("算不完：{}", w.path().display());
+    }
+
+    #[test]
+    fn saved_sizes_round_trip() {
+        let at = |s| SystemTime::UNIX_EPOCH + Duration::from_secs(s);
+        let k = |p: &str, bytes, got| Kept {
+            path: p.into(),
+            total: Total { bytes, files: 2, dirs: 1 },
+            took: Duration::from_millis(1500),
+            got: at(got),
+        };
+        let v = vec![k(r"C:\a", 10, 100), k(r"D:\有 空白\b", 20, 300), k(r"c:\A", 5, 50)];
+        let text = kept_text(v);
+        // 同一個資料夾（不分大小寫）只留最新的，新的排前面
+        assert_eq!(parse_kept(&text), vec![k(r"D:\有 空白\b", 20, 300), k(r"C:\a", 10, 100)]);
+        assert_eq!(kept_text(vec![]), "\n");
+        // 壞掉的行略過
+        assert_eq!(parse_kept("x|1|2|3|4|C:\\a\n1|2|3|4|5|\n1|2|3\n").len(), 0);
+        let many: Vec<Kept> = (0..KEEP_SIZES as u64 + 5).map(|i| k(&format!(r"C:\{i}"), i, i)).collect();
+        assert_eq!(parse_kept(&kept_text(many)).len(), KEEP_SIZES);
+    }
+
+    #[test]
+    fn saved_sizes_show_at_once() {
+        let d = std::env::temp_dir().join(format!("explorer-scan-saved-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&d);
+        fs::create_dir_all(d.join("fresh")).unwrap();
+        fs::create_dir_all(d.join("old")).unwrap();
+        let file = d.join("sizes.txt");
+        let now = SystemTime::now();
+        let mut kept = vec![
+            Kept { path: d.join("fresh"), total: Total { bytes: 7, files: 1, dirs: 0 }, took: Duration::ZERO, got: now },
+            Kept {
+                path: d.join("old"),
+                total: Total { bytes: 9, files: 1, dirs: 0 },
+                took: Duration::ZERO,
+                got: now - Duration::from_secs(3600),
+            },
+        ];
+        // 其他視窗存的
+        let other = PathBuf::from(r"Z:\別的視窗");
+        kept.push(Kept { path: other.clone(), total: Total::default(), took: Duration::ZERO, got: now });
+        fs::write(&file, kept_text(kept)).unwrap();
+
+        let ctx = Context::default();
+        let sizes = Sizes::with_file(&ctx, Some(file.clone()));
+        // 剛算過的直接用，不必重算
+        assert_eq!(sizes.get(&d.join("fresh")), Some(Total { bytes: 7, files: 1, dirs: 0 }));
+        assert!(sizes.shared.started.get().is_none() && lock(&sizes.shared.state).queue.is_empty());
+        // 舊的先顯示舊數字，同時排進去重算
+        assert_eq!(sizes.get(&d.join("old")), Some(Total { bytes: 9, files: 1, dirs: 0 }));
+        assert!(sizes.shared.started.get().is_some());
+        let busy = || lock(&sizes.shared.state).slots.get(&d.join("old")).is_some_and(|v| v.busy);
+        for _ in 0..200 {
+            if !busy() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(25));
+        }
+        assert_eq!(sizes.get(&d.join("old")), Some(Total::default()));
+        sizes.save();
+        let saved = parse_kept(&fs::read_to_string(&file).unwrap());
+        let find = |p: &Path| saved.iter().find(|k| k.path == p).map(|k| k.total);
+        assert_eq!(find(&d.join("old")), Some(Total::default()), "重算後的存回去");
+        assert_eq!(find(&d.join("fresh")).map(|t| t.bytes), Some(7));
+        assert_eq!(find(&other), Some(Total::default()), "其他視窗存的不能不見");
+        // 測試用的 Sizes 不寫任何檔案
+        Sizes::new(&ctx).save();
+        let _ = fs::remove_dir_all(&d);
     }
 
     #[test]
