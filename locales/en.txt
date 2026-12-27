@@ -955,3 +955,5 @@ GIF 和影片背景先不播放	GIF and video backgrounds don't play
 搜尋檔案內容	Search file contents
 搜尋時也找文字檔裡面的字（會讀取檔案）	Also find words inside text files (reads files)
 搜尋 {}（也找檔案內容）	Search {} (including file contents)
+最多記住幾個資料夾	Folders to remember
+算好的大小會存起來，重開程式時先顯示；記越多，佔的記憶體和硬碟空間越多	Calculated sizes are saved and shown first after a restart. More folders use more memory and disk space.

@@ -8,14 +8,14 @@ use eframe::egui::{
 };
 use std::sync::Arc;
 
-use super::tools::{Moved, button, dim, field, icon_button, text_width};
+use super::tools::{Moved, button, dim, field, icon_button, text_width, thousands};
 use super::text_clipped;
 use crate::backend::dialog::Pick;
 use crate::backend::fonts;
 use crate::i18n::{self, Lang};
 use crate::look::{ACCENTS, Back, Fit, Look, Mode, Part, SCHEMES, color_text};
 use crate::model::*;
-use crate::settings::{Density, SaverMode, Settings, ZOOMS};
+use crate::settings::{Density, SIZE_KEEPS, SaverMode, Settings, ZOOMS};
 use crate::theme::{self, g};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -117,6 +117,7 @@ impl View {
                     Page::More => {
                         super::update::section(ui, &mut st.settings, &st.update, out);
                         super::takeover::section(ui, &mut st.takeover, out);
+                        sizes(ui, &mut st.settings);
                         head(ui, tr!("主題與資料"));
                         self.more(ui, &mut st.settings, out);
                     }
@@ -765,6 +766,20 @@ fn layout(ui: &mut Ui, s: &mut Settings, out: &mut Vec<Action>) {
             }
         });
     });
+}
+
+// ───────────── 資料夾大小 ─────────────
+
+/// 資料夾大小插件最多存幾個資料夾
+fn sizes(ui: &mut Ui, s: &mut Settings) {
+    head(ui, tr!("資料夾大小"));
+    let names = SIZE_KEEPS.map(|n| thousands(n as u64));
+    let names: Vec<&str> = names.iter().map(String::as_str).collect();
+    let about = tr!("算好的大小會存起來，重開程式時先顯示；記越多，佔的記憶體和硬碟空間越多");
+    let now = SIZE_KEEPS.iter().position(|n| *n == s.size_keep);
+    if let Some(k) = choose(ui, "size_keep", tr!("最多記住幾個資料夾"), about, &names, now) {
+        s.size_keep = SIZE_KEEPS[k];
+    }
 }
 
 // ───────────── 省電 ─────────────

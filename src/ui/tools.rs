@@ -101,7 +101,8 @@ impl OpenTool {
             Tool::DiskMap => match folder_target(st) {
                 None => State::Nothing(tr!("請先開啟或選取一個資料夾。")),
                 Some(p) if !scan::allowed(&p) => State::Nothing(tr!("網路位置和壓縮檔裡面不支援這項功能。")),
-                Some(p) => State::Disk(Disk::new(ctx, p)),
+                // 資料夾大小開著的話，分析完的大小清單裡也直接用
+                Some(p) => State::Disk(Disk::new(ctx, p, st.settings.plugins.on(Plugin::FolderSize).then(|| st.sizes.clone()))),
             },
             Tool::Duplicates => match st.tab().location.path() {
                 None => State::Nothing(tr!("請先開啟要尋找的資料夾。")),
@@ -357,7 +358,7 @@ fn working(ui: &mut Ui, what: &str, detail: &str) {
     ui.ctx().request_repaint_after(Duration::from_millis(100));
 }
 
-fn thousands(n: u64) -> String {
+pub(super) fn thousands(n: u64) -> String {
     let s = n.to_string();
     let mut r = String::new();
     for (i, c) in s.chars().enumerate() {
@@ -1035,9 +1036,19 @@ const HUES: [Color32; 8] = [
 ];
 
 impl Disk {
-    fn new(ctx: &Context, root: PathBuf) -> Self {
+    fn new(ctx: &Context, root: PathBuf, sizes: Option<scan::Sizes>) -> Self {
         let p = root.clone();
-        let task = Task::start(ctx, move |progress| scan::tree(&p, progress));
+        let task = Task::start(ctx, move |progress| {
+            let start = std::time::Instant::now();
+            let tree = scan::tree(&p, progress);
+            // 中途取消的不完整，不能記
+            if let Some(s) = sizes
+                && progress.keep_going()
+            {
+                s.learn_tree(&tree, start.elapsed());
+            }
+            tree
+        });
         Disk { root, task: Some(task), tree: Node::default(), trail: vec![], picked: None }
     }
 
