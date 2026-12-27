@@ -8,8 +8,9 @@ use std::io::Read;
 use std::ops::Range;
 use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, channel};
+use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant, SystemTime};
 
 use eframe::egui::epaint::Shadow;
@@ -24,7 +25,7 @@ use super::home::style_scrollbar;
 use super::{details_pane, paint_icon, text_clipped};
 use crate::backend::listing::{format_date, format_size};
 use crate::backend::picture::{self, Picture};
-use crate::backend::scan::{self, Total};
+use crate::backend::scan::{self, SizeState, Total};
 use crate::backend::viewer::{self, Kind, Phase, Viewer};
 use crate::backend::{places, zipfs};
 use crate::model::*;
@@ -52,7 +53,7 @@ pub struct Preview {
     path: PathBuf,
     /// 選取剛換到這裡，還在等它停下來
     next: Option<(PathBuf, Instant)>,
-    loading: Option<(Receiver<Loaded>, Instant)>,
+    loading: Option<Loading>,
     started: bool,
     meta: Option<Meta>,
     body: Body,
@@ -62,6 +63,8 @@ pub struct Preview {
     full: bool,
     font: f32,
     scroll: Scroll,
+    /// 正在看的資料夾大小；換檔或關閉時丟掉，只有預覽要的計算就會停下來
+    sizes: Option<scan::Watch>,
 }
 
 #[derive(Default)]
@@ -113,6 +116,55 @@ struct Loaded {
     data: Data,
 }
 
+/// 背景執行緒正在讀的那一個
+struct Loading {
+    rx: Receiver<Loaded>,
+    since: Instant,
+    /// 換檔或關閉時舉起，讀到一半的盡快停下
+    stop: Arc<AtomicBool>,
+}
+
+/// 同時最多幾個在讀檔、解碼。換檔時舊的要讀到下一個檢查點才停得下來（單張圖片解到一半停不了），
+/// 連按方向鍵時不限制的話，會有一堆大圖同時佔著記憶體和硬碟。
+const LOADS: usize = 2;
+static LOADS_BUSY: Mutex<usize> = Mutex::new(0);
+static LOAD_DONE: Condvar = Condvar::new();
+
+/// 輪到讀檔的許可；丟掉時讓給下一個
+struct LoadTurn;
+
+impl LoadTurn {
+    /// 等到有空位；等的時候被換掉就不讀了。
+    fn wait(stopped: &dyn Fn() -> bool) -> Option<LoadTurn> {
+        let mut busy = LOADS_BUSY.lock().unwrap_or_else(|e| e.into_inner());
+        loop {
+            if stopped() {
+                return None;
+            }
+            if *busy < LOADS {
+                *busy += 1;
+                return Some(LoadTurn);
+            }
+            busy = LOAD_DONE.wait_timeout(busy, Duration::from_millis(100)).unwrap_or_else(|e| e.into_inner()).0;
+        }
+    }
+}
+
+impl Drop for LoadTurn {
+    fn drop(&mut self) {
+        *LOADS_BUSY.lock().unwrap_or_else(|e| e.into_inner()) -= 1;
+        LOAD_DONE.notify_all();
+    }
+}
+
+impl Drop for Preview {
+    fn drop(&mut self) {
+        if let Some(l) = &self.loading {
+            l.stop.store(true, Ordering::Relaxed);
+        }
+    }
+}
+
 enum Body {
     Empty,
     Picture(Image),
@@ -154,6 +206,7 @@ impl Preview {
             full: false,
             font: FONT,
             scroll: Scroll::default(),
+            sizes: None,
         }
     }
 
@@ -165,17 +218,30 @@ impl Preview {
         if matches!(self.body, Body::Native { .. }) {
             self.body = Body::Empty;
         }
+        if self.path != path {
+            self.sizes = None;
+        }
+        // 還沒讀完的那個不要了：大圖、GIF、ZIP 裡的大檔案都可能要好幾秒
+        if let Some(l) = self.loading.take() {
+            l.stop.store(true, Ordering::Relaxed);
+        }
         self.path = path.clone();
         self.next = None;
         self.started = true;
         let max = ctx.input(|i| i.max_texture_side).min(4096) as u32;
         let (tx, rx) = channel();
-        let ctx = ctx.clone();
+        let stop = Arc::new(AtomicBool::new(false));
+        let (ctx, mine) = (ctx.clone(), stop.clone());
         std::thread::spawn(move || {
-            let _ = tx.send(load(&path, max));
-            ctx.request_repaint();
+            let stopped = || mine.load(Ordering::Relaxed);
+            let Some(_turn) = LoadTurn::wait(&stopped) else { return };
+            let loaded = load(&path, max, &stopped);
+            if !stopped() {
+                let _ = tx.send(loaded);
+                ctx.request_repaint();
+            }
         });
-        self.loading = Some((rx, Instant::now()));
+        self.loading = Some(Loading { rx, since: Instant::now(), stop });
     }
 
     fn poll(&mut self, ctx: &Context, st: &AppState) {
@@ -198,7 +264,7 @@ impl Preview {
         if !self.started {
             self.start(ctx, self.path.clone());
         }
-        let Some((rx, since)) = &self.loading else { return };
+        let Some(Loading { rx, since, .. }) = &self.loading else { return };
         let loaded = match rx.try_recv() {
             Ok(l) => l,
             Err(std::sync::mpsc::TryRecvError::Empty) => {
@@ -306,7 +372,8 @@ fn target(st: &AppState) -> Option<PathBuf> {
 
 // ───────────── 載入（背景執行緒）─────────────
 
-fn load(path: &Path, max: u32) -> Loaded {
+/// `stop` 回傳 true 表示已經換成別的檔案，可以放棄。
+fn load(path: &Path, max: u32, stop: &dyn Fn() -> bool) -> Loaded {
     let fail = |m: &str| Loaded { meta: None, data: Data::Message(m.into()) };
     if places::wsl_missing(path) {
         return fail(tr!("無法讀取這個 WSL 位置。"));
@@ -339,9 +406,8 @@ fn load(path: &Path, max: u32) -> Loaded {
         if own.unwrap_or(0) > ZIP_LIMIT {
             return fail(tr!("這個檔案太大，請先解壓縮再開啟。"));
         }
-        match zipfs::extract_to_temp(&zip, &[path.to_path_buf()], true) {
-            Ok(v) if !v.is_empty() => file = v[0].clone(),
-            Ok(_) => return fail(tr!("壓縮檔裡已經沒有這個項目。")),
+        match zipfs::preview_copy(&zip, path, stop) {
+            Ok(f) => file = f,
             Err(m) => return fail(&m),
         }
     }
@@ -365,7 +431,7 @@ fn load(path: &Path, max: u32) -> Loaded {
     } else if meta.size == 0 {
         Data::Card(Some(tr!("這是空白檔案。").into()))
     } else {
-        content(&meta, max)
+        content(&meta, max, stop)
     };
     Loaded { meta: Some(meta), data }
 }
@@ -378,13 +444,13 @@ const MEDIA: &[&str] = &[
     "wav", "flac", "wma", "ogg", "opus", "aif", "aiff", "amr", "ac3",
 ];
 
-fn content(meta: &Meta, max: u32) -> Data {
+fn content(meta: &Meta, max: u32, stop: &dyn Fn() -> bool) -> Data {
     let p = &meta.file;
     let ext = p.extension().map(|e| e.to_string_lossy().to_lowercase()).unwrap_or_default();
     let name = p.file_name().unwrap_or_default().to_string_lossy();
     let e = ext.as_str();
     if PICTURES.contains(&e) {
-        return match picture::load(p, max) {
+        return match picture::load_until(p, max, stop) {
             // PNG 只剩開頭時不會報錯，解出來是一片透明
             Some(i) if i.frames.iter().all(|(f, _)| f.pixels().iter().all(|c| c.a() == 0)) => {
                 Data::Card(Some(tr!("這張圖片沒有可以顯示的內容，可能是全透明的，或檔案已損毀。").into()))
@@ -1155,7 +1221,7 @@ fn content_ui(ui: &mut Ui, r: Rect, p: &mut Preview, st: &mut AppState) {
     let mut turn_into = None;
     match &mut p.body {
         Body::Empty => {
-            if p.loading.as_ref().is_some_and(|l| l.1.elapsed() > PATIENCE) {
+            if p.loading.as_ref().is_some_and(|l| l.since.elapsed() > PATIENCE) {
                 message(ui, r, tr!("正在載入…"));
             }
         }
@@ -1165,16 +1231,33 @@ fn content_ui(ui: &mut Ui, r: Rect, p: &mut Preview, st: &mut AppState) {
         Body::Table(t) => table_ui(ui, r, t, &mut p.font, &mut p.scroll),
         Body::Archive(v) => archive_ui(ui, r, v, st, &mut p.scroll),
         Body::Folder(t) => {
-            let total = t.or_else(|| st.sizes.get(&p.path));
-            let unknown = t.is_none() && !scan::allowed(&p.path);
-            let lines = match total {
-                Some(t) => vec![
-                    (tr!("大小").to_owned(), format_size(t.bytes)),
-                    (tr!("包含").to_owned(), trf!("{} 個檔案，{} 個資料夾", t.files, t.dirs)),
-                ],
-                None if unknown => vec![],
-                None => vec![(tr!("大小").to_owned(), tr!("正在計算…").to_owned())],
+            let state = match t {
+                Some(t) => SizeState::Ready(*t),
+                None => {
+                    if p.sizes.as_ref().is_none_or(|w| w.path() != p.path) {
+                        p.sizes = Some(st.sizes.watch(&p.path));
+                    }
+                    p.sizes.as_ref().map_or(SizeState::Waiting, scan::Watch::state)
+                }
             };
+            let size = |s: String| (tr!("大小").to_owned(), s);
+            let lines = match state {
+                SizeState::Ready(t) => {
+                    vec![size(format_size(t.bytes)), (tr!("包含").to_owned(), trf!("{} 個檔案，{} 個資料夾", t.files, t.dirs))]
+                }
+                // 大資料夾在機械硬碟上可能要算好幾分鐘，邊算邊顯示數到哪裡
+                SizeState::Counting(t) if t.files + t.dirs > 0 => vec![
+                    size(trf!("{}（還在計算）", format_size(t.bytes))),
+                    (tr!("包含").to_owned(), trf!("目前找到 {} 個檔案，{} 個資料夾", t.files, t.dirs)),
+                ],
+                SizeState::Counting(_) | SizeState::Waiting => vec![size(tr!("正在計算…").to_owned())],
+                SizeState::Held => vec![size(tr!("省電中，不計算資料夾大小").to_owned())],
+                SizeState::Link => vec![size(tr!("這是捷徑連結，不計算大小").to_owned())],
+                SizeState::Skipped => vec![],
+            };
+            if matches!(state, SizeState::Counting(_) | SizeState::Waiting) {
+                ui.ctx().request_repaint_after(Duration::from_millis(250));
+            }
             card(ui, r, &p.path, p.meta.as_ref(), lines, None, st);
         }
         Body::Card(note) => {
@@ -1803,6 +1886,25 @@ mod tests {
         assert_eq!(clock(65.9), "1:05");
     }
 
+    #[test]
+    fn replaced_loads_give_way() {
+        let never = || false;
+        let a = LoadTurn::wait(&never).unwrap();
+        let b = LoadTurn::wait(&never).unwrap();
+        // 兩個都在讀：第三個要等，等的時候被換掉就不讀了
+        let gone = Arc::new(AtomicBool::new(false));
+        let g = gone.clone();
+        let third = std::thread::spawn(move || LoadTurn::wait(&|| g.load(Ordering::Relaxed)).is_some());
+        std::thread::sleep(Duration::from_millis(150));
+        assert!(!third.is_finished(), "沒有空位要等");
+        gone.store(true, Ordering::Relaxed);
+        assert!(!third.join().unwrap());
+        drop(a);
+        let c = LoadTurn::wait(&never);
+        assert!(c.is_some(), "讀完一個就空出位子");
+        drop((b, c));
+    }
+
     /// 真的讀檔、再用沒有視窗的 egui 畫出來，確認每種內容都不會出錯。
     #[test]
     fn load_and_draw() {
@@ -1811,7 +1913,7 @@ mod tests {
         let put = |name: &str, b: &[u8]| {
             let p = dir.join(name);
             std::fs::write(&p, b).unwrap();
-            load(&p, 4096).data
+            load(&p, 4096, &|| false).data
         };
         // 2x1，兩格的 GIF
         let mut gif = b"GIF89a\x02\0\x01\0\x80\0\0\xff\0\0\0\0\xff".to_vec();
@@ -1823,6 +1925,8 @@ mod tests {
 
         let Data::Picture(pic) = put("a.gif", &gif) else { panic!("gif") };
         assert_eq!((pic.size, pic.frames.len()), ((2, 1), 2));
+        // 已經換成別的檔案：不必解完
+        assert!(!matches!(load(&dir.join("a.gif"), 4096, &|| true).data, Data::Picture(_)));
         let Data::Text(text) = put("a.rs", "fn main() {\n\t// 註\n}\n".repeat(500).as_bytes()) else { panic!("rs") };
         assert_eq!(text.lines.len(), 1500);
         let Data::Markdown(md) = put("a.md", "# 標題\n- `x`\n> q\n\n|a|b|\n|-|-|\n|1|2|\n\n```\nx\n```\n---".as_bytes()) else {
@@ -1833,8 +1937,8 @@ mod tests {
         assert!(matches!(put("b.zzz", &[0, 1, 2, 3, 255, 0, 0, 9]), Data::Card(None)));
         assert!(matches!(put("bad.png", b"not a picture"), Data::Card(Some(_))));
         assert!(matches!(put("empty.txt", b""), Data::Card(Some(_))));
-        assert!(matches!(load(&dir.join("gone.txt"), 4096).data, Data::Message(_)));
-        assert!(matches!(load(&dir, 4096).data, Data::Folder(None)));
+        assert!(matches!(load(&dir.join("gone.txt"), 4096, &|| false).data, Data::Message(_)));
+        assert!(matches!(load(&dir, 4096, &|| false).data, Data::Folder(None)));
         std::fs::remove_dir_all(&dir).unwrap();
 
         let ctx = Context::default();
