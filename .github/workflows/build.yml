@@ -1,4 +1,4 @@
-# 每次推送和合併請求都跑測試、編譯，並做出安裝檔。平常只放在該次執行的頁面供下載；
+# 有改到程式時，推送和合併請求都會跑測試、編譯，並做出安裝檔。平常只放在該次執行的頁面供下載；
 # 推送 releases-版本 標籤時，全部成功後會發佈到 Releases，已經安裝的人就會收到更新。
 name: 測試與編譯
 
@@ -6,7 +6,23 @@ on:
   push:
     branches: ["**"]
     tags: ["releases-*"]
+    # 只改了這些就不必編譯。推送標籤時 GitHub 不看這個清單，發佈一定會測試和編譯
+    paths-ignore:
+      - "**.md"
+      - "docs/**"
+      - "tools/**"
+      - LICENSE
+      - push.cmd
+      - .gitignore
   pull_request:
+    # 和上面一樣
+    paths-ignore:
+      - "**.md"
+      - "docs/**"
+      - "tools/**"
+      - LICENSE
+      - push.cmd
+      - .gitignore
   workflow_dispatch:
 
 permissions:
