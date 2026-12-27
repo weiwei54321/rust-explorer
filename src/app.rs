@@ -214,7 +214,7 @@ impl App {
                 preview: None,
                 tags: crate::tags::Tags::load(),
                 shelf: crate::shelf::Shelf::load(),
-                sizes: crate::backend::scan::Sizes::stored(ctx),
+                sizes: crate::backend::scan::Sizes::stored(ctx, settings.size_keep),
                 settings: settings.clone(),
                 addons: Addons::load(),
                 host: Default::default(),
@@ -348,6 +348,7 @@ impl App {
             self.hold_sizes = hold;
             self.st.sizes.hold(hold);
         }
+        self.st.sizes.set_keep(self.st.settings.size_keep);
     }
 
     /// 省電時每秒最多畫 30 次：捲動、拖曳和動畫這類連續重畫時才會等，

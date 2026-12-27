@@ -147,7 +147,12 @@ pub struct Settings {
     /// 自動檢查更新
     pub update: crate::backend::update::Mode,
     pub saver: Saver,
+    /// 資料夾大小最多存幾個資料夾，見 `SIZE_KEEPS`
+    pub size_keep: usize,
 }
+
+/// 「最多記住幾個資料夾的大小」可以選的
+pub const SIZE_KEEPS: [usize; 3] = [1_000, crate::backend::scan::KEEP_SIZES, 50_000];
 
 impl Default for Settings {
     fn default() -> Self {
@@ -176,6 +181,7 @@ impl Default for Settings {
             iso_date: false,
             update: Default::default(),
             saver: Saver::default(),
+            size_keep: crate::backend::scan::KEEP_SIZES,
         }
     }
 }
@@ -221,6 +227,7 @@ impl Settings {
                     s.folder_view = ViewMode::ALL.into_iter().find(|m| format!("{m:?}") == v).unwrap_or(s.folder_view)
                 }
                 "iso_date" => s.iso_date = v == "true",
+                "size_keep" => s.size_keep = v.parse().ok().filter(|n| SIZE_KEEPS.contains(n)).unwrap_or(s.size_keep),
                 "update" => s.update = Mode::ALL.into_iter().find(|m| format!("{m:?}") == v).unwrap_or(s.update),
                 "saver" => s.saver.mode = SaverMode::ALL.into_iter().find(|m| format!("{m:?}") == v).unwrap_or(s.saver.mode),
                 _ if k.starts_with("saver.") => s.saver.set(&k[6..], v),
@@ -246,7 +253,7 @@ impl Settings {
         for p in Plugin::ALL {
             t += &format!("plugin.{}={}\n", p.id(), self.plugins.on(p));
         }
-        t += &format!("volume={}\n", self.volume);
+        t += &format!("volume={}\nsize_keep={}\n", self.volume, self.size_keep);
         t += &format!(
             "lang={}\nfont={}\nzoom={}\ndensity={:?}\nsidebar={}\ntoolbar={}\nsingle_click={}\nstart={}\nfolder_view={:?}\niso_date={}\nupdate={:?}\n",
             self.lang.map_or("auto", Lang::id),
@@ -437,5 +444,10 @@ mod tests {
     #[test]
     fn bad_values_fall_back() {
         assert_eq!(Settings::parse("sidebar_width=NaN\ndefault_view=Tiles\nwindow=1,2\n???\nzoom=5\nlang=xx\ndensity=?"), Settings::default());
+        // 資料夾大小只接受選單裡有的數量
+        assert_eq!(Settings::parse("size_keep=50000").size_keep, 50_000);
+        assert_eq!(Settings::parse("size_keep=7").size_keep, Settings::default().size_keep);
+        let s = Settings { size_keep: 1_000, ..Settings::default() };
+        assert_eq!(Settings::parse(&s.to_text()), s);
     }
 }
