@@ -14,6 +14,7 @@ mod model;
 mod plugins;
 mod script;
 mod settings;
+mod shelf;
 mod store;
 mod tags;
 mod theme;

@@ -767,6 +767,7 @@ fn search(ui: &mut Ui, rect: Rect, base: Id, st: &mut AppState, s: &mut State, o
     }
 
     let title = st.tab().location.title();
+    let content = st.settings.plugins.on(Plugin::ContentSearch);
     let t = st.tab_mut();
     let has_text = !t.search_text.is_empty();
     let mag = pos2(rect.right() - 19.0, rect.center().y);
@@ -774,7 +775,7 @@ fn search(ui: &mut Ui, rect: Rect, base: Id, st: &mut AppState, s: &mut State, o
     let text_right = if has_text { clear_rect.left() - 2.0 } else { rect.right() - 34.0 };
     let inner = Rect::from_min_max(pos2(rect.left() + 15.0, rect.top()), pos2(text_right, rect.bottom() - 4.0));
     if !has_text {
-        let hint = trf!("搜尋 {}", title);
+        let hint = if content { trf!("搜尋 {}（也找檔案內容）", title) } else { trf!("搜尋 {}", title) };
         text_clipped(ui, inner, Align2::LEFT_CENTER, &hint, FontId::proportional(14.0), theme::gray(0xcf));
     }
     let resp = line_edit(ui, inner, edit_id, &mut t.search_text, grab);
@@ -1574,23 +1575,28 @@ fn shelf_menu(ui: &mut Ui, st: &mut AppState, out: &mut Vec<Action>) {
     menu::separator(ui);
     let px = (16.0 * ui.ctx().pixels_per_point()).round() as u32;
     let max = 200;
-    for p in st.shelf.iter().take(max) {
-        // 圖示由副檔名決定就好，不為了這份清單去讀磁碟
-        let ext = p.extension().map(|e| e.to_string_lossy().to_lowercase());
-        let tex = st.icons.get(&ext.map_or(IconKey::Folder, IconKey::Ext), px);
+    for (p, dir) in st.shelf.iter().take(max) {
+        // 圖示由加入時記下的種類和副檔名決定，不為了這份清單去讀磁碟
+        let key = if dir {
+            IconKey::Folder
+        } else {
+            IconKey::Ext(p.extension().map(|e| e.to_string_lossy().to_lowercase()).unwrap_or_default())
+        };
+        let tex = st.icons.get(&key, px);
+        let pic = Pic::Tex(tex, if dir { g::FOLDER } else { g::FILE });
         let name = p.file_name().map_or_else(|| p.display().to_string(), |n| n.to_string_lossy().into_owned());
-        let (resp, remove) = menu::item_with_button(ui, Item::new(Pic::Tex(tex, g::FILE), &name).draggable(), tr!("移除"));
+        let (resp, remove) = menu::item_with_button(ui, Item::new(pic, &name).draggable(), tr!("移除"));
         if remove.clicked() {
-            out.push(Action::ShelfRemove(p.clone()));
+            out.push(Action::ShelfRemove(p.to_path_buf()));
         }
         let resp = resp.on_hover_text(p.display().to_string());
         if resp.double_clicked() {
-            out.push(Action::Open(vec![p.clone()]));
+            out.push(Action::Open(vec![p.to_path_buf()]));
             ui.close();
         }
         if resp.drag_started_by(PointerButton::Primary) {
             // 收起面板，底下的資料夾才放得到；拖出視窗就交給系統，可以放到其他程式
-            egui::DragAndDrop::set_payload(ui.ctx(), vec![p.clone()]);
+            egui::DragAndDrop::set_payload(ui.ctx(), vec![p.to_path_buf()]);
             ui.ctx().data_mut(|d| d.insert_temp(shelf_drag_id(), true));
             ui.close();
         }

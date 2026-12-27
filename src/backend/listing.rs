@@ -421,6 +421,18 @@ impl Query {
         }
         Query(terms)
     }
+    /// 搜尋檔案內容用的字：有萬用字元的搜尋只比對檔名，回傳 None。
+    fn words(&self) -> Option<Vec<String>> {
+        let mut v = vec![];
+        for t in &self.0 {
+            match t {
+                Term::Contains(s) => v.push(s.clone()),
+                Term::Glob(_) => return None,
+            }
+        }
+        (!v.is_empty()).then_some(v)
+    }
+
     fn matches(&self, name: &str) -> bool {
         let name = name.to_lowercase();
         self.0.iter().all(|t| match t {
@@ -466,6 +478,84 @@ struct Search {
     queue: Mutex<Queue>,
     wake: Condvar,
     found: AtomicUsize,
+    /// 也搜尋檔案內容
+    content: Option<Content>,
+}
+
+/// 搜尋檔案內容時，一個檔案最多讀這麼多
+const CONTENT_MAX: u64 = 4 << 20;
+/// 等著讀內容的檔案排到這麼多，掃資料夾的就先等一下，記憶體才不會一直漲
+const CONTENT_QUEUE: usize = 20_000;
+/// 內容只在雲端，讀取會觸發下載
+const CLOUD: u32 = 0x1000 | 0x4_0000 | 0x40_0000;
+
+/// 檔名不符合、但可能是文字檔的，排隊讀內容。和掃資料夾分開，機械硬碟上只用一條讀，磁頭才不會來回跳。
+struct Content {
+    words: Vec<String>,
+    /// 排著的檔案，以及資料夾掃完了沒
+    files: Mutex<(VecDeque<Entry>, bool)>,
+    wake: Condvar,
+    /// 結果已經夠多，不再讀
+    full: AtomicBool,
+}
+
+impl Content {
+    /// 刻意不跳過 node_modules、target 這類資料夾：使用者選擇全部都讀，大專案搜內容本來就比較久。
+    fn wants(fd: &WIN32_FIND_DATAW, name: &std::ffi::OsStr) -> bool {
+        let size = u64::from(fd.nFileSizeHigh) << 32 | u64::from(fd.nFileSizeLow);
+        !is_dir(fd)
+            && size > 0
+            && fd.dwFileAttributes & CLOUD == 0
+            && super::text::is_text_ext(&lower_ext(name), &name.to_string_lossy())
+    }
+
+    fn add(&self, e: Entry, out: &Batcher) {
+        let mut q = lock(&self.files);
+        while q.0.len() >= CONTENT_QUEUE && !out.cancelled() && !self.full.load(Ordering::Relaxed) {
+            q = self.wake.wait_timeout(q, Duration::from_millis(30)).unwrap_or_else(PoisonError::into_inner).0;
+        }
+        if !self.full.load(Ordering::Relaxed) {
+            q.0.push_back(e);
+        }
+        self.wake.notify_all();
+    }
+
+    /// 掃完了：讀完排著的就結束
+    fn done(&self) {
+        lock(&self.files).1 = true;
+        self.wake.notify_all();
+    }
+
+    fn next(&self, out: &Batcher) -> Option<Entry> {
+        let mut q = lock(&self.files);
+        loop {
+            if out.cancelled() {
+                return None;
+            }
+            if let Some(e) = q.0.pop_front() {
+                self.wake.notify_all();
+                return Some(e);
+            }
+            if q.1 {
+                return None;
+            }
+            q = self.wake.wait_timeout(q, Duration::from_millis(30)).unwrap_or_else(PoisonError::into_inner).0;
+        }
+    }
+}
+
+/// 檔案前 `CONTENT_MAX` 位元組裡有沒有全部的字（不分大小寫）。讀不到或不是文字就當作沒有。
+fn file_contains(p: &Path, words: &[String]) -> bool {
+    use std::io::Read;
+    let Ok(f) = std::fs::File::open(p) else { return false };
+    let mut b = Vec::new();
+    if f.take(CONTENT_MAX).read_to_end(&mut b).is_err() {
+        return false;
+    }
+    let cut = b.len() as u64 == CONTENT_MAX;
+    let Some(t) = super::text::decode_text(&b, cut) else { return false };
+    let t = t.to_lowercase();
+    words.iter().all(|w| t.contains(w.as_str()))
 }
 
 impl Search {
@@ -502,6 +592,10 @@ impl Search {
                     return false;
                 }
                 out.push(entry_from(dir, fd, false));
+            } else if let Some(c) = &self.content
+                && Content::wants(fd, &name)
+            {
+                c.add(entry_from(dir, fd, false), out);
             }
             // 不進入連結以免迴圈；資源回收筒之類的系統資料夾也不搜
             if is_dir(fd) && !is_link(fd) && fd.dwFileAttributes & SUPER != SUPER {
@@ -525,10 +619,30 @@ impl Search {
         }
         out.flush();
     }
+
+    /// 讀排隊的檔案內容，符合的加進結果
+    fn read(&self, c: &Content, out: &mut Batcher) {
+        while let Some(e) = c.next(out) {
+            if self.found.load(Ordering::Relaxed) >= SEARCH_LIMIT {
+                break;
+            }
+            if file_contains(&e.path, &c.words) {
+                if self.found.fetch_add(1, Ordering::Relaxed) >= SEARCH_LIMIT {
+                    break;
+                }
+                out.push(e);
+            }
+            out.tick();
+        }
+        // 不讓掃資料夾的卡在排滿的佇列上
+        c.full.store(true, Ordering::Relaxed);
+        c.wake.notify_all();
+        out.flush();
+    }
 }
 
-/// 遞迴搜尋 `root` 底下名稱符合 `query` 的項目。
-pub fn search(root: &Location, query: &str, ctx: &Context) -> Loader {
+/// 遞迴搜尋 `root` 底下名稱符合 `query` 的項目。`content`：文字檔的內容有全部的字也算（不搜網路位置和 ZIP）。
+pub fn search(root: &Location, query: &str, content: bool, ctx: &Context) -> Loader {
     let (root, query) = (root.clone(), Query::parse(query));
     spawn_loader(ctx, move |out| {
         if query.0.is_empty() {
@@ -557,33 +671,62 @@ pub fn search(root: &Location, query: &str, ctx: &Context) -> Loader {
                 });
             }
         };
+        let words = query.words().filter(|_| content && !roots.iter().any(|r| places::is_remote(r)));
+        // 機械硬碟上只用一條讀內容
+        let spinning = roots.iter().any(|r| drive_letter(r).and_then(super::scan::spinning_disk).is_some());
+        let readers = if spinning { 1 } else { 2 };
         let s = Search {
             query,
             queue: Mutex::new(Queue::default()),
             wake: Condvar::new(),
             found: AtomicUsize::new(0),
+            content: words.map(|words| Content {
+                words,
+                files: Mutex::default(),
+                wake: Condvar::new(),
+                full: AtomicBool::new(false),
+            }),
         };
-        // 根目錄先在本執行緒掃，才能回報「找不到／沒有權限」
-        let single = roots.len() == 1;
-        for r in roots {
-            if let Err(e) = s.scan(&r, false, out)
-                && single
-            {
-                return Err(friendly_error(&e, &r));
-            }
-        }
         std::thread::scope(|scope| {
-            for _ in 0..3 {
-                let mut o = Batcher::new(&out.tx, &out.ctx, &out.cancel);
-                let s = &s;
-                scope.spawn(move || {
-                    let _com = places::Com::new();
-                    s.work(&mut o);
-                });
+            if let Some(c) = &s.content {
+                for _ in 0..readers {
+                    let mut o = Batcher::new(&out.tx, &out.ctx, &out.cancel);
+                    let s = &s;
+                    scope.spawn(move || s.read(c, &mut o));
+                }
             }
+            let finish = || {
+                if let Some(c) = &s.content {
+                    c.done();
+                }
+            };
+            // 根目錄先在本執行緒掃，才能回報「找不到／沒有權限」
+            let single = roots.len() == 1;
+            for r in &roots {
+                if let Err(e) = s.scan(r, false, out)
+                    && single
+                {
+                    finish();
+                    return Err(friendly_error(&e, r));
+                }
+            }
+            let workers: Vec<_> = (0..3)
+                .map(|_| {
+                    let mut o = Batcher::new(&out.tx, &out.ctx, &out.cancel);
+                    let s = &s;
+                    scope.spawn(move || {
+                        let _com = places::Com::new();
+                        s.work(&mut o);
+                    })
+                })
+                .collect();
             s.work(out);
-        });
-        Ok(())
+            for w in workers {
+                let _ = w.join();
+            }
+            finish();
+            Ok(())
+        })
     })
 }
 
@@ -1329,7 +1472,7 @@ mod tests {
         let (v, _) = wait(list(&Location::Path(deep), &ctx));
         assert_eq!(names(&v), ["deep.bin"]);
         // 搜尋也要走得到長路徑
-        let (v, _) = wait(search(&Location::Path(t.0.clone()), "deep *.bin", &ctx));
+        let (v, _) = wait(search(&Location::Path(t.0.clone()), "deep *.bin", false, &ctx));
         assert_eq!(names(&v), ["deep.bin"]);
 
         let (v, _) = wait(list(&Location::Path(r"C:\".into()), &ctx));
@@ -1355,12 +1498,43 @@ mod tests {
             .is_ok_and(|o| o.status.success());
         assert!(ok, "無法建立 junction");
         let ctx = Context::default();
-        let (v, _) = wait(search(&Location::Path(t.0.clone()), "NEEDLE", &ctx));
+        let (v, _) = wait(search(&Location::Path(t.0.clone()), "NEEDLE", false, &ctx));
         assert_eq!(v.len(), 1);
         let (v, _) = wait(list(&Location::Path(t.0.join("a")), &ctx));
         assert!(v.iter().any(|e| e.name == "loop" && e.is_dir()));
         // 先移除連結本身，避免清理時走進去
         std::fs::remove_dir(t.0.join("a").join("loop")).unwrap();
+    }
+
+    #[test]
+    fn search_finds_words_inside_text_files() {
+        let t = Temp::new("content");
+        let d = t.0.join("子資料夾");
+        std::fs::create_dir_all(&d).unwrap();
+        std::fs::write(t.0.join("notes.txt"), "會議紀錄：Budget 2027 草案").unwrap();
+        // UTF-16（記事本的「Unicode」）和 Big5 也要找得到
+        let mut u16 = vec![0xff, 0xfe];
+        u16.extend("預算 budget".encode_utf16().flat_map(u16::to_le_bytes));
+        std::fs::write(d.join("wide.md"), u16).unwrap();
+        std::fs::write(d.join("big5.txt"), [0xb9, 0x77, 0xba, 0xe2, b' ', b'B', b'U', b'D', b'G', b'E', b'T']).unwrap();
+        // 不是文字檔的副檔名不讀
+        std::fs::write(t.0.join("data.bin"), "budget").unwrap();
+        std::fs::write(t.0.join("other.txt"), "nothing here").unwrap();
+        let ctx = Context::default();
+        let names = |q: &str, content: bool| {
+            let (v, _) = wait(search(&Location::Path(t.0.clone()), q, content, &ctx));
+            let mut n: Vec<String> = v.into_iter().map(|e| e.name).collect();
+            n.sort();
+            n
+        };
+        assert_eq!(names("budget", true), ["big5.txt", "notes.txt", "wide.md"]);
+        // 每個字都要有；不分大小寫
+        assert_eq!(names("BUDGET 預算", true), ["big5.txt", "wide.md"]);
+        // 檔名符合的照樣列出，不會重複
+        assert_eq!(names("notes", true), ["notes.txt"]);
+        // 插件關著就只比對檔名；萬用字元只比對檔名
+        assert!(names("budget", false).is_empty());
+        assert!(names("budg*", true).is_empty());
     }
 
     #[test]

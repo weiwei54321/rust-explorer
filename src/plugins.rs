@@ -14,6 +14,7 @@ pub enum Plugin {
     Duplicates,
     Checksum,
     RestoreTabs,
+    ContentSearch,
 }
 
 /// 插件開的視窗
@@ -27,7 +28,7 @@ pub enum Tool {
 }
 
 impl Plugin {
-    pub const ALL: [Plugin; 10] = [
+    pub const ALL: [Plugin; 11] = [
         Plugin::QuickLook,
         Plugin::Palette,
         Plugin::Shelf,
@@ -38,6 +39,7 @@ impl Plugin {
         Plugin::Duplicates,
         Plugin::Checksum,
         Plugin::RestoreTabs,
+        Plugin::ContentSearch,
     ];
 
     /// 設定檔裡的名稱，不可更動
@@ -53,6 +55,7 @@ impl Plugin {
             Plugin::Duplicates => "duplicates",
             Plugin::Checksum => "checksum",
             Plugin::RestoreTabs => "restore_tabs",
+            Plugin::ContentSearch => "content_search",
         }
     }
 
@@ -68,6 +71,7 @@ impl Plugin {
             Plugin::Duplicates => tr!("尋找重複檔案"),
             Plugin::Checksum => tr!("檔案雜湊值"),
             Plugin::RestoreTabs => tr!("還原上次的分頁"),
+            Plugin::ContentSearch => tr!("搜尋檔案內容"),
         }
     }
 
@@ -83,6 +87,7 @@ impl Plugin {
             Plugin::Duplicates => tr!("比對內容，找出目前資料夾裡的重複檔案"),
             Plugin::Checksum => tr!("計算 MD5、SHA-1、SHA-256 並比對"),
             Plugin::RestoreTabs => tr!("啟動時開啟上次關閉時的所有分頁"),
+            Plugin::ContentSearch => tr!("搜尋時也找文字檔裡面的字（會讀取檔案）"),
         }
     }
 
@@ -98,6 +103,7 @@ impl Plugin {
             Plugin::Duplicates => g::COPY,
             Plugin::Checksum => g::SHIELD,
             Plugin::RestoreTabs => g::CLOCK,
+            Plugin::ContentSearch => g::FILE,
         }
     }
 
@@ -115,7 +121,7 @@ impl Plugin {
 
     /// 會一直讀磁碟，或會改變啟動行為的，要使用者自己打開
     fn default_on(self) -> bool {
-        !matches!(self, Plugin::FolderSize | Plugin::RestoreTabs)
+        !matches!(self, Plugin::FolderSize | Plugin::RestoreTabs | Plugin::ContentSearch)
     }
 }
 
