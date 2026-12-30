@@ -586,6 +586,8 @@ pub struct AppState {
     pub hwnd: isize,
     /// 開著的插件視窗
     pub tool: Option<crate::ui::tools::OpenTool>,
+    /// 空間分析的浮動視窗；關掉後留著結果，下次打開直接顯示
+    pub disk: Option<crate::ui::tools::Disk>,
     /// 開著的快速預覽
     pub preview: Option<crate::ui::preview::Preview>,
     pub tags: crate::tags::Tags,

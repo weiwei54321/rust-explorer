@@ -10,8 +10,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use eframe::egui::{
-    self, Align2, Color32, Context, CornerRadius, Event, Frame, Id, ImeEvent, Key, Margin, Modal, Modifiers, Rect,
-    Response, ScrollArea, Sense, Stroke, StrokeKind, TextEdit, Ui, UiBuilder, Vec2, pos2, vec2,
+    self, Align2, Color32, Context, CornerRadius, Event, Frame, Id, ImeEvent, Key, Margin, Modal, Modifiers, Order,
+    Rect, Response, ScrollArea, Sense, Stroke, StrokeKind, TextEdit, Ui, UiBuilder, Vec2, pos2, vec2,
 };
 
 use super::text_clipped;
@@ -37,7 +37,6 @@ enum State {
     Nothing(&'static str),
     Palette(Palette),
     Rename(Rename),
-    Disk(Disk),
     Same(Duplicates),
     Hash(Checksum),
     Settings(super::settings::View),
@@ -98,12 +97,8 @@ impl OpenTool {
         let state = match tool {
             Tool::Palette => State::Palette(Palette::new(st)),
             Tool::BatchRename => Rename::new(st),
-            Tool::DiskMap => match folder_target(st) {
-                None => State::Nothing(tr!("請先開啟或選取一個資料夾。")),
-                Some(p) if !scan::allowed(&p) => State::Nothing(tr!("網路位置和壓縮檔裡面不支援這項功能。")),
-                // 資料夾大小開著的話，分析完的大小清單裡也直接用
-                Some(p) => State::Disk(Disk::new(ctx, p, st.settings.plugins.on(Plugin::FolderSize).then(|| st.sizes.clone()))),
-            },
+            // 可以分析時由 `open_disk` 開浮動視窗，這裡只說明開不了的原因
+            Tool::DiskMap => State::Nothing(disk_target(st).err().unwrap_or_default()),
             Tool::Duplicates => match st.tab().location.path() {
                 None => State::Nothing(tr!("請先開啟要尋找的資料夾。")),
                 Some(p) if !scan::allowed(p) => State::Nothing(tr!("網路位置和壓縮檔裡面不支援這項功能。")),
@@ -133,7 +128,6 @@ pub fn show(ctx: &Context, st: &mut AppState, out: &mut Vec<Action>) {
             });
         }
         State::Rename(r) => card(ctx, glyph, title, vec2(720.0, 600.0), out, |ui, out| r.show(ui, out)),
-        State::Disk(d) => card(ctx, glyph, title, vec2(1040.0, 720.0), out, |ui, out| d.show(ui, out)),
         State::Same(d) => card(ctx, glyph, title, vec2(780.0, 640.0), out, |ui, out| d.show(ui, out)),
         State::Hash(h) => card(ctx, glyph, title, vec2(620.0, 0.0), out, |ui, out| h.show(ui, out)),
         State::Settings(v) => v.show(ctx, st, out),
@@ -161,6 +155,15 @@ fn folder_target(st: &AppState) -> Option<PathBuf> {
     match st.tab().selected_paths().as_slice() {
         [p] if known_folder(st, p) => Some(p.clone()),
         _ => st.tab().location.path().map(Path::to_path_buf),
+    }
+}
+
+/// 空間分析要看的資料夾，或不能分析的原因
+fn disk_target(st: &AppState) -> Result<PathBuf, &'static str> {
+    match folder_target(st) {
+        None => Err(tr!("請先開啟或選取一個資料夾。")),
+        Some(p) if !scan::allowed(&p) => Err(tr!("網路位置和壓縮檔裡面不支援這項功能。")),
+        Some(p) => Ok(p),
     }
 }
 
@@ -1015,13 +1018,20 @@ fn problems(items: &[Target], names: &[String], others: &HashSet<(PathBuf, Strin
 
 // ───────────── 空間分析 ─────────────
 
-struct Disk {
+/// 空間分析：不擋住檔案清單的浮動視窗。關掉後留著分析結果，再打開時直接顯示。
+pub struct Disk {
     root: PathBuf,
     task: Option<Task<Node>>,
     tree: Node,
     /// 從根部往下走到目前顯示的資料夾
     trail: Vec<usize>,
     picked: Option<PathBuf>,
+    /// 「資料夾大小」開著時，分析完把大小交給它
+    sizes: Option<scan::Sizes>,
+    /// 看得到；false = 關掉了，結果留著下次用
+    shown: bool,
+    /// 重新分析完要回到的資料夾
+    back_to: Option<PathBuf>,
 }
 
 const HUES: [Color32; 8] = [
@@ -1037,8 +1047,14 @@ const HUES: [Color32; 8] = [
 
 impl Disk {
     fn new(ctx: &Context, root: PathBuf, sizes: Option<scan::Sizes>) -> Self {
-        let p = root.clone();
-        let task = Task::start(ctx, move |progress| {
+        let task = Some(Self::start(ctx, &root, sizes.clone()));
+        Disk { root, task, tree: Node::default(), trail: vec![], picked: None, sizes, shown: true, back_to: None }
+    }
+
+    /// 在背景分析 `root`；分析完把資料夾大小交給「資料夾大小」，清單裡就不必再算
+    fn start(ctx: &Context, root: &Path, sizes: Option<scan::Sizes>) -> Task<Node> {
+        let p = root.to_path_buf();
+        Task::start(ctx, move |progress| {
             let start = std::time::Instant::now();
             let tree = scan::tree(&p, progress);
             // 中途取消的不完整，不能記
@@ -1048,8 +1064,29 @@ impl Disk {
                 s.learn_tree(&tree, start.elapsed());
             }
             tree
-        });
-        Disk { root, task: Some(task), tree: Node::default(), trail: vec![], picked: None }
+        })
+    }
+
+    /// 重新分析，分析完回到現在看的資料夾
+    fn again(&mut self, ctx: &Context) {
+        self.back_to = self.node().path.clone();
+        self.task = Some(Self::start(ctx, &self.root, self.sizes.clone()));
+    }
+
+    /// 再打開空間分析：上次的結果裡有 `target` 就直接回到那裡，不必重新分析
+    fn reopen(&mut self, target: &Path) -> bool {
+        if self.task.is_some() {
+            // 還在分析（視窗一定開著，關掉就停了）：同一個資料夾就繼續等
+            return self.root.as_path() == target;
+        }
+        let Some(trail) = trail_to(&self.tree, target) else { return false };
+        // 上次太小沒列出細項的資料夾，重新分析才看得到裡面
+        let n = trail.iter().fold(&self.tree, |n, &i| &n.children[i]);
+        if !trail.is_empty() && n.children.is_empty() && n.bytes > 0 {
+            return false;
+        }
+        (self.trail, self.picked, self.shown) = (trail, None, true);
+        true
     }
 
     fn node(&self) -> &Node {
@@ -1060,6 +1097,9 @@ impl Disk {
         if let Some(t) = &self.task {
             if let Some(n) = t.poll() {
                 (self.tree, self.task) = (n, None);
+                // 重新分析完回到原本看的資料夾；找不到（刪掉了）就回到最上層
+                self.trail = self.back_to.take().and_then(|p| trail_to(&self.tree, &p)).unwrap_or_default();
+                self.picked = None;
             } else {
                 let (f, b) = (t.progress.files.load(Ordering::Relaxed), t.progress.bytes.load(Ordering::Relaxed));
                 let detail = trf!("已讀取 {} 個檔案，共 {}", thousands(f), format_size(b));
@@ -1121,15 +1161,16 @@ impl Disk {
         }
 
         let shown = node.path.clone();
+        let mut again = false;
         let mut bottom = ui.new_child(UiBuilder::new().max_rect(full.with_min_y(full.bottom() - 34.0)).id_salt("disk_bottom"));
         bottom.horizontal(|ui| {
+            again = button(ui, tr!("重新分析"), false, true);
+            // 跳過去之後空間分析照樣開著
             if let Some(p) = shown.filter(|_| button(ui, tr!("在檔案總管中開啟這個資料夾"), false, true)) {
-                out.push(Action::CloseTool);
                 out.push(Action::Navigate(Location::Path(p)));
             }
             if let Some(p) = &self.picked {
                 if button(ui, tr!("顯示選取的項目"), false, true) {
-                    out.push(Action::CloseTool);
                     out.push(Action::RevealInFolder(p.clone()));
                 }
                 let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), 32.0), Sense::hover());
@@ -1144,6 +1185,9 @@ impl Disk {
         if let Some(i) = enter {
             self.trail.push(i);
             self.picked = None;
+        }
+        if again {
+            self.again(ui.ctx());
         }
     }
 
@@ -1204,6 +1248,92 @@ impl Disk {
             self.picked = None;
         }
     }
+}
+
+/// 從分析結果的最上層走到 `target` 要經過的項目；結果裡沒有這個資料夾（在別處，或在太小、沒列出細項的資料夾裡）時回傳 None。
+fn trail_to(tree: &Node, target: &Path) -> Option<Vec<usize>> {
+    let mut n = tree;
+    if !target.starts_with(n.path.as_ref()?) {
+        return None;
+    }
+    let mut trail = vec![];
+    while n.path.as_deref() != Some(target) {
+        let i = n.children.iter().position(|c| c.dir && c.path.as_deref().is_some_and(|p| target.starts_with(p)))?;
+        trail.push(i);
+        n = &n.children[i];
+    }
+    Some(trail)
+}
+
+/// 打開空間分析。上次的結果涵蓋要看的資料夾就直接顯示，否則重新分析。
+pub fn open_disk(ctx: &Context, st: &mut AppState) {
+    let Ok(target) = disk_target(st) else {
+        // 說明為什麼開不了
+        st.preview = None;
+        st.tool = Some(OpenTool::new(Tool::DiskMap, ctx, st));
+        return;
+    };
+    if st.disk.as_mut().is_some_and(|d| d.reopen(&target)) {
+        return;
+    }
+    // 資料夾大小開著的話，分析完的大小清單裡也直接用
+    let sizes = st.settings.plugins.on(Plugin::FolderSize).then(|| st.sizes.clone());
+    st.disk = Some(Disk::new(ctx, target, sizes));
+}
+
+/// 空間分析的浮動視窗。`files` 是檔案清單的範圍，視窗放在裡面；其他插件視窗開著時暫時不能操作。
+pub fn show_disk(ctx: &Context, files: Rect, st: &mut AppState, out: &mut Vec<Action>) {
+    let free = st.tool.is_none();
+    let Some(d) = st.disk.as_mut().filter(|d| d.shown) else { return };
+    if disk_window(ctx, files.shrink(4.0), d, free, out) {
+        // 停掉還沒做完的分析；分析好的結果留著，下次打開直接看。第一次分析就沒做完的不留
+        let first = d.tree.path.is_none();
+        if d.task.take().is_some() && first {
+            st.disk = None;
+        } else {
+            (d.shown, d.back_to) = (false, None);
+        }
+    }
+}
+
+/// 畫空間分析的視窗，可以拖動和調整大小；回傳是否按了關閉。`area`：視窗可以放的範圍；`free`：沒有其他插件視窗擋著。
+fn disk_window(ctx: &Context, area: Rect, d: &mut Disk, free: bool, out: &mut Vec<Action>) -> bool {
+    let size = vec2(1040.0, 720.0).min(area.size());
+    let p = Plugin::DiskMap;
+    let mut close = false;
+    egui::Window::new("")
+        .id(Id::unique("disk_window"))
+        .title_bar(false)
+        .resizable(true)
+        .order(Order::Middle)
+        .constrain_to(area)
+        .default_pos(area.center() - size / 2.0)
+        .default_size(size)
+        .min_size(vec2(420.0, 320.0).min(area.size()))
+        .max_size(area.size())
+        .frame(frame(ctx))
+        .interactable(free)
+        .show(ctx, |ui| {
+            if !free {
+                ui.disable();
+            }
+            ui.spacing_mut().item_spacing = vec2(8.0, 6.0);
+            // 標題列，拖著它移動視窗
+            let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), 30.0), Sense::hover());
+            let c = theme::c();
+            ui.painter().text(pos2(r.left() + 9.0, r.center().y), Align2::CENTER_CENTER, p.glyph(), theme::glyph(16.0), c.accent);
+            ui.painter().text(pos2(r.left() + 28.0, r.center().y), Align2::LEFT_CENTER, p.name(), theme::bold(14.0), c.text);
+            let x = Rect::from_center_size(pos2(r.right() - 13.0, r.center().y), Vec2::splat(28.0));
+            close = icon_button(ui, x, "disk_close", g::CLOSE, 10.0, true).on_hover_text(tr!("關閉")).clicked();
+            ui.add_space(6.0);
+            // 在方塊圖上拖不會移動視窗，只有標題列和四周可以
+            let body = ui.available_rect_before_wrap();
+            let _ = ui.interact(body, Id::unique("disk_body"), Sense::drag());
+            d.show(ui, out);
+            // 填滿視窗，調整大小時才不會縮回內容的大小
+            let _ = ui.allocate_rect(ui.available_rect_before_wrap(), Sense::hover());
+        });
+    close
 }
 
 /// 畫兩層方塊；回傳點到的第一層項目。
@@ -1886,6 +2016,134 @@ mod tests {
         assert_eq!(at(s.frame(vec![], &mut again), "空間分析"), home);
     }
 
+    /// 測試用的分析結果：C:\r 底下有 sub（裡面有 deep 和一個檔案）和一個檔案
+    fn disk_tree() -> Node {
+        let node = |p: &str, bytes: u64, dir: bool, children: Vec<Node>| Node {
+            name: p.rsplit('\\').next().unwrap_or(p).into(),
+            path: Some(p.into()),
+            bytes,
+            files: 1,
+            dir,
+            children,
+            ..Node::default()
+        };
+        let sub = node(r"C:\r\sub", 700, true, vec![node(r"C:\r\sub\deep", 600, true, vec![]), node(r"C:\r\sub\er", 100, false, vec![])]);
+        node(r"C:\r", 1000, true, vec![sub, node(r"C:\r\file", 300, false, vec![])])
+    }
+
+    /// 已經分析完的空間分析
+    fn finished(tree: Node) -> Disk {
+        let root = tree.path.clone().unwrap_or_default();
+        Disk { root, task: None, tree, trail: vec![], picked: None, sizes: None, shown: true, back_to: None }
+    }
+
+    /// 畫一個 frame：左上角是代表檔案清單的按鈕，加上空間分析的視窗。回傳是否按了關閉
+    fn disk_frame(c: &Context, d: &mut Disk, out: &mut Vec<Action>, behind: &mut bool, free: bool) -> bool {
+        egui::Area::new(Id::new("behind")).order(Order::Background).fixed_pos(pos2(10.0, 10.0)).show(c, |ui| {
+            *behind |= ui.button("後面的按鈕").clicked();
+        });
+        let area = Rect::from_min_size(egui::Pos2::ZERO, vec2(1200.0, 800.0)).shrink(4.0);
+        disk_window(c, area, d, free, out)
+    }
+
+    #[test]
+    fn disk_finds_folders_again() {
+        let tree = disk_tree();
+        assert_eq!(trail_to(&tree, Path::new(r"C:\r")), Some(vec![]));
+        assert_eq!(trail_to(&tree, Path::new(r"C:\r\sub")), Some(vec![0]));
+        assert_eq!(trail_to(&tree, Path::new(r"C:\r\sub\deep")), Some(vec![0, 0]));
+        // 不在結果裡、在別處、或是檔案
+        assert_eq!(trail_to(&tree, Path::new(r"C:\r\sub\deep\more")), None);
+        assert_eq!(trail_to(&tree, Path::new(r"C:\other")), None);
+        assert_eq!(trail_to(&tree, Path::new(r"C:\r\file")), None);
+        // 關掉後再打開：結果裡有的資料夾直接回到那裡，不重新分析
+        let mut d = finished(tree);
+        d.shown = false;
+        assert!(d.reopen(Path::new(r"C:\r\sub")));
+        assert_eq!((d.trail.clone(), d.shown), (vec![0], true));
+        assert!(d.reopen(Path::new(r"C:\r")));
+        assert!(d.trail.is_empty());
+        // 上次沒列出細項的資料夾、不在結果裡的資料夾：要重新分析
+        assert!(!d.reopen(Path::new(r"C:\r\sub\deep")));
+        assert!(!d.reopen(Path::new(r"D:\")));
+    }
+
+    #[test]
+    fn disk_window_floats_and_resizes() {
+        let mut s = Stage::new();
+        let mut d = finished(disk_tree());
+        let mut out = vec![];
+        let mut behind = false;
+        // 不擋住後面的檔案清單
+        s.click("後面的按鈕", |c| _ = disk_frame(c, &mut d, &mut out, &mut behind, true));
+        assert!(behind, "空間分析不能擋住檔案清單");
+        s.click("deep", |c| _ = disk_frame(c, &mut d, &mut out, &mut false, true));
+        assert_eq!(d.trail, [0]);
+        // 跳到資料夾後視窗還開著
+        out.clear();
+        s.click("在檔案總管中開啟", |c| _ = disk_frame(c, &mut d, &mut out, &mut false, true));
+        let [Action::Navigate(l)] = &out[..] else { panic!("{out:?}") };
+        assert_eq!(*l, Location::Path(r"C:\r\sub".into()));
+        // 其他插件視窗開著時不能操作
+        d.trail.clear();
+        s.click("deep", |c| _ = disk_frame(c, &mut d, &mut out, &mut false, false));
+        assert!(d.trail.is_empty());
+
+        // 拖右下角調整大小，左上角不動
+        let id = Id::unique("disk_window");
+        let before = s.ctx.memory(|m| m.area_rect(id)).unwrap();
+        let from = before.right_bottom() - vec2(3.0, 3.0);
+        let by = vec2(-300.0, -200.0);
+        let button = |pos, pressed| Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: Modifiers::NONE };
+        for e in [
+            Event::PointerMoved(from),
+            button(from, true),
+            Event::PointerMoved(from + by / 2.0),
+            Event::PointerMoved(from + by),
+            button(from + by, false),
+        ] {
+            s.frame(vec![e], |c| _ = disk_frame(c, &mut d, &mut out, &mut false, true));
+        }
+        s.frame(vec![], |c| _ = disk_frame(c, &mut d, &mut out, &mut false, true));
+        let after = s.ctx.memory(|m| m.area_rect(id)).unwrap();
+        assert!(after.width() < before.width() - 250.0 && after.height() < before.height() - 150.0, "{before:?} {after:?}");
+        assert!((after.min - before.min).length() < 2.0, "{before:?} {after:?}");
+        let mut close = false;
+        s.click(g::CLOSE, |c| close |= disk_frame(c, &mut d, &mut out, &mut false, true));
+        assert!(close);
+    }
+
+    #[test]
+    fn disk_reanalysis_keeps_place() {
+        let dir = std::env::temp_dir().join(format!("explorer-disk-again-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let b = dir.join("a").join("b");
+        std::fs::create_dir_all(&b).unwrap();
+        // 很小的資料夾不列出內容，要夠大才看得到下一層
+        std::fs::write(b.join("big.bin"), vec![1u8; 300 << 10]).unwrap();
+        let mut s = Stage::new();
+        let mut d = Disk::new(&s.ctx, dir.clone(), None);
+        let mut out = vec![];
+        let wait = |s: &mut Stage, d: &mut Disk, out: &mut Vec<Action>| {
+            for _ in 0..500 {
+                s.frame(vec![], |c| _ = disk_frame(c, d, out, &mut false, true));
+                if d.task.is_none() {
+                    return;
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            panic!("分析一直沒完成");
+        };
+        wait(&mut s, &mut d, &mut out);
+        assert!(d.reopen(&b));
+        assert_eq!(d.trail, [0, 0]);
+        d.again(&s.ctx);
+        wait(&mut s, &mut d, &mut out);
+        // 重新分析完回到原本看的資料夾
+        assert_eq!(d.node().path.as_deref(), Some(b.as_path()));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn windows_work() {
         let mut s = Stage::new();
@@ -1907,12 +2165,13 @@ mod tests {
         let leaf = |n: &str, bytes| Node { name: n.into(), path: Some(n.into()), bytes, files: 1, ..Node::default() };
         let sub = Node { children: vec![leaf("deep", 600), leaf("er", 100)], ..leaf("sub", 700) };
         let tree = Node { children: vec![sub, leaf("file", 300)], ..leaf("root", 1000) };
-        let mut d = Disk { root: "root".into(), task: None, tree, trail: vec![], picked: None };
+        let mut d = Disk { root: "root".into(), tree, ..finished(Node::default()) };
         let mut out = vec![];
         s.click("deep", |c| card(c, Tool::DiskMap, vec2(1040.0, 720.0), &mut out, |ui, out| d.show(ui, out)));
         assert_eq!(d.trail, [0]);
         s.click("在檔案總管中開啟", |c| card(c, Tool::DiskMap, vec2(1040.0, 720.0), &mut out, |ui, out| d.show(ui, out)));
-        let [Action::CloseTool, Action::Navigate(l)] = &out[..] else { panic!("{out:?}") };
+        // 跳過去之後空間分析照樣開著
+        let [Action::Navigate(l)] = &out[..] else { panic!("{out:?}") };
         assert_eq!(*l, Location::Path("sub".into()));
         s.click("root", |c| card(c, Tool::DiskMap, vec2(1040.0, 720.0), &mut vec![], |ui, out| d.show(ui, out)));
         assert!(d.trail.is_empty());

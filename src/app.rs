@@ -211,6 +211,7 @@ impl App {
                 focus_search: false,
                 hwnd,
                 tool: None,
+                disk: None,
                 preview: None,
                 tags: crate::tags::Tags::load(),
                 shelf: crate::shelf::Shelf::load(),
@@ -1264,16 +1265,18 @@ impl App {
                 match p {
                     Plugin::QuickLook => self.st.preview = None,
                     Plugin::FolderSize => self.st.sizes.leave(),
+                    Plugin::DiskMap => self.st.disk = None,
                     // 正在搜尋的話照新的設定重搜
                     Plugin::ContentSearch if self.st.tab().search_active.is_some() => self.start_load(ctx, false),
                     _ => {}
                 }
             }
+            Action::OpenTool(t) if !self.st.settings.plugins.on(t.plugin()) => {}
+            // 浮動視窗，不擋住檔案清單
+            Action::OpenTool(Tool::DiskMap) => ui::tools::open_disk(ctx, &mut self.st),
             Action::OpenTool(t) => {
-                if self.st.settings.plugins.on(t.plugin()) {
-                    self.st.preview = None;
-                    self.st.tool = Some(ui::tools::OpenTool::new(t, ctx, &self.st));
-                }
+                self.st.preview = None;
+                self.st.tool = Some(ui::tools::OpenTool::new(t, ctx, &self.st));
             }
             Action::CloseTool => self.st.tool = None,
             Action::TogglePreview => {
@@ -2121,6 +2124,7 @@ impl eframe::App for App {
             ui::sidebar::draw_edge(root, e);
         }
         ui::addons::windows(&ctx, files.inner, &mut self.st, &mut out);
+        ui::tools::show_disk(&ctx, files.inner, &mut self.st, &mut out);
         if self.st.preview.is_some() {
             ui::preview::show(&ctx, &mut self.st, &mut out);
         }
