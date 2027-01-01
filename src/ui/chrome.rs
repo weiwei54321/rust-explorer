@@ -647,7 +647,7 @@ fn address(ui: &mut Ui, rect: Rect, base: Id, st: &mut AppState, s: &mut State, 
         menu::dropdown(&resp, 260.0, |ui| {
             for (name, l) in crumbs[..first].iter().rev() {
                 if menu::item(ui, Item::new(Pic::Glyph(location_or_folder_glyph(l)), name)).clicked() {
-                    out.push(Action::Navigate(l.clone()));
+                    out.push(Action::NavigateBreadcrumb(l.clone()));
                     ui.close();
                 }
             }
@@ -668,7 +668,7 @@ fn address(ui: &mut Ui, rect: Rect, base: Id, st: &mut AppState, s: &mut State, 
         // 14 點的中文字在行高內偏低，往上修正才和截圖一致
         text_clipped(ui, r.shrink2(vec2(PAD, 0.0)).translate(vec2(0.0, -2.0)), Align2::LEFT_CENTER, name, font.clone(), theme::c().text);
         if resp.clicked() {
-            out.push(Action::Navigate(l.clone()));
+            out.push(Action::NavigateBreadcrumb(l.clone()));
         } else if resp.middle_clicked() {
             out.push(Action::NewTab(Some(l.clone())));
         }
@@ -717,7 +717,7 @@ fn crumb_chevron(
                 let tex = st.icons.get(&l.icon(), px);
                 let pic = Pic::Tex(tex, location_or_folder_glyph(l));
                 if menu::item(ui, Item::new(pic, name).strong(Some(l) == current)).clicked() {
-                    out.push(Action::Navigate(l.clone()));
+                    out.push(Action::NavigateBreadcrumb(l.clone()));
                     ui.close();
                 }
             }

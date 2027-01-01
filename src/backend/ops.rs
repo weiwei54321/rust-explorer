@@ -2133,6 +2133,36 @@ pub fn open_with(hwnd: isize, path: &Path) {
     });
 }
 
+/// Locate a VS Code installation without relying solely on PATH.
+pub fn vscode_executable() -> Option<PathBuf> {
+    let mut candidates = Vec::new();
+    if let Some(local) = std::env::var_os("LOCALAPPDATA") {
+        candidates.push(PathBuf::from(local).join(r"Programs\Microsoft VS Code\Code.exe"));
+    }
+    if let Some(program_files) = std::env::var_os("ProgramFiles") {
+        candidates.push(PathBuf::from(program_files).join(r"Microsoft VS Code\Code.exe"));
+    }
+    if let Some(program_files) = std::env::var_os("ProgramFiles(x86)") {
+        candidates.push(PathBuf::from(program_files).join(r"Microsoft VS Code\Code.exe"));
+    }
+    if let Some(found) = candidates.into_iter().find(|p| p.is_file()) {
+        return Some(found);
+    }
+    let output = std::process::Command::new("where.exe").arg("code.exe").output().ok()?;
+    let path = String::from_utf8_lossy(&output.stdout).lines().next()?.trim().to_owned();
+    let found = PathBuf::from(path);
+    found.is_file().then_some(found)
+}
+
+/// Open a file or folder in Visual Studio Code when installed.
+pub fn open_with_code(path: &Path) {
+    let Some(exe) = vscode_executable() else { return };
+    let path = path.to_path_buf();
+    sta_thread(move || {
+        let _ = std::process::Command::new(exe).arg(path).spawn();
+    });
+}
+
 pub fn open_terminal(dir: &Path) {
     use std::os::windows::process::CommandExt;
     const CREATE_NEW_CONSOLE: u32 = 0x10;
