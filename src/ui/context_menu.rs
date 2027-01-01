@@ -114,6 +114,7 @@ struct Info {
     addons: Vec<(String, Action)>,
     tag: Option<usize>,
     has_tag: bool,
+    vscode: bool,
 }
 
 struct Menu {
@@ -203,8 +204,8 @@ fn for_items(i: &Info) -> Menu {
     if movable {
         v.push(Item::cmd(g::ZIP, tr!("壓縮成 ZIP 檔案"), "", Action::Compress));
     }
-    if let Some(f) = file.filter(|f| is_archive(f)) {
-        v.push(Item::cmd(g::FOLDER_OPEN, tr!("全部解壓縮…"), "", Action::Extract(f)));
+    if let Some(f) = file.as_ref().filter(|f| is_archive(f)) {
+        v.push(Item::cmd(g::FOLDER_OPEN, tr!("全部解壓縮…"), "", Action::Extract(f.clone())));
     }
     v.push(Item::cmd(g::LINK, tr!("複製路徑"), "Ctrl+Shift+C", Action::CopyPathText));
     if i.plugins.on(Plugin::Tags) {
@@ -225,7 +226,14 @@ fn for_items(i: &Info) -> Menu {
         v.push(Item::sub(g::PUZZLE, tr!("工具"), more));
     }
     if let Some(d) = dir {
-        v.push(Item::cmd(g::TERMINAL, tr!("在終端機中開啟"), "", Action::OpenTerminal(d)));
+        v.push(Item::cmd(g::TERMINAL, tr!("在終端機中開啟"), "", Action::OpenTerminal(d.clone())));
+        if i.vscode {
+            v.push(Item { tint: Some(Color32::from_rgb(0x22, 0x9A, 0xE8)), ..Item::cmd(g::FILE, tr!("以 Code 開啟"), "", Action::OpenWithCode(d)) });
+        }
+    } else if let Some(f) = &file {
+        if i.vscode {
+            v.push(Item { tint: Some(Color32::from_rgb(0x22, 0x9A, 0xE8)), ..Item::cmd(g::FILE, tr!("以 Code 開啟"), "", Action::OpenWithCode(f.clone())) });
+        }
     }
     v.push(Item::cmd(g::PROPERTIES, tr!("內容"), "Alt+Enter", Action::Properties(i.paths.clone())));
     v.push(Item::sep());
@@ -317,6 +325,9 @@ fn background(i: &Info) -> Menu {
             ],
         ));
         v.push(Item::cmd(g::TERMINAL, tr!("在終端機中開啟"), "", Action::OpenTerminal(d.clone())));
+        if i.vscode {
+            v.push(Item { tint: Some(Color32::from_rgb(0x22, 0x9A, 0xE8)), ..Item::cmd(g::FILE, tr!("以 Code 開啟"), "", Action::OpenWithCode(d.clone())) });
+        }
         let more = tools(i, false);
         if !more.is_empty() {
             v.push(Item::sub(g::PUZZLE, tr!("工具"), more));
@@ -436,6 +447,7 @@ fn gather(st: &AppState, target: &MenuTarget) -> Info {
         checkboxes: st.settings.checkboxes,
         details_pane: st.settings.details_pane,
         plugins: st.settings.plugins,
+        vscode: crate::backend::ops::vscode_executable().is_some(),
         ..Info::default()
     };
     // 本機頁列的是磁碟，不是可以交給插件處理的檔案

@@ -424,6 +424,8 @@ pub struct ContextMenu {
 pub enum Action {
     // 導覽
     Navigate(Location),
+    /// 從路徑麵包屑導覽，並選取目標目錄下原路徑的第一層子目錄。
+    NavigateBreadcrumb(Location),
     NavigateText(String),
     Back,
     Forward,
@@ -457,6 +459,7 @@ pub enum Action {
     Open(Vec<PathBuf>),
     OpenWith(PathBuf),
     OpenTerminal(PathBuf),
+    OpenWithCode(PathBuf),
     /// 在檔案所在資料夾中選取它
     RevealInFolder(PathBuf),
     Cut,

@@ -1068,6 +1068,15 @@ impl App {
         }
         match action {
             Action::Navigate(l) => self.navigate(ctx, l),
+            Action::NavigateBreadcrumb(l) => {
+                let select = self.st.tab().location.full_path().and_then(|current| {
+                    let target = l.full_path()?;
+                    let relative = current.strip_prefix(&target).ok()?;
+                    let first = relative.components().next()?;
+                    Some(target.join(first.as_os_str()))
+                }).into_iter().collect();
+                self.navigate_select(ctx, l, select);
+            }
             Action::NavigateText(s) => match places::resolve_text(&s) {
                 Some(l) => self.navigate(ctx, l),
                 // 不是位置就當成程式名稱，跟 Windows 一樣在目前的資料夾執行
@@ -1192,6 +1201,7 @@ impl App {
             Action::Open(paths) => self.open(ctx, paths),
             Action::OpenWith(p) => ops::open_with(hwnd, &p),
             Action::OpenTerminal(p) => ops::open_terminal(&p),
+            Action::OpenWithCode(p) => ops::open_with_code(&p),
             Action::ConnectDrive(share) => self.background(ctx, move || match netdrive::connect(hwnd, share.as_deref()) {
                 Ok(Some(c)) => Job::DriveConnected(c),
                 Ok(None) => Job::DrivesChanged,
@@ -1680,6 +1690,7 @@ impl App {
             }
             Action::OpenWith(p)
             | Action::OpenTerminal(p)
+            | Action::OpenWithCode(p)
             | Action::Pin(p)
             | Action::AddFavorite(p)
             | Action::Extract(p) => inside(p),
