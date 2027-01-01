@@ -2142,13 +2142,38 @@ pub fn vscode_executable() -> Option<PathBuf> {
             use windows::Win32::System::Registry::{HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE};
 
             let key = r"Software\Microsoft\Windows\CurrentVersion\App Paths\Code.exe";
-            [HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE]
+            let registered = [HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE]
                 .into_iter()
                 .find_map(|root| {
                     let value = super::places::registry_string_at(root, key, "")?;
                     let path = PathBuf::from(super::places::expand_env(value.trim().trim_matches('"')));
                     (path.is_absolute() && path.is_file()).then_some(path)
-                })
+                });
+
+            // Older VS Code installers (before 1.109) may not register App Paths.
+            // Fall back to the standard per-user and per-machine installation locations.
+            registered.or_else(|| {
+                let candidates = [
+                    std::env::var_os("LOCALAPPDATA").map(|root| {
+                        PathBuf::from(root)
+                            .join("Programs")
+                            .join("Microsoft VS Code")
+                            .join("Code.exe")
+                    }),
+                    std::env::var_os("ProgramFiles").map(|root| {
+                        PathBuf::from(root)
+                            .join("Microsoft VS Code")
+                            .join("Code.exe")
+                    }),
+                    std::env::var_os("ProgramFiles(x86)").map(|root| {
+                        PathBuf::from(root)
+                            .join("Microsoft VS Code")
+                            .join("Code.exe")
+                    }),
+                ];
+
+                candidates.into_iter().flatten().find(|path| path.is_file())
+            })
         })
         .clone()
 }
