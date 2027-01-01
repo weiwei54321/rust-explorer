@@ -611,6 +611,7 @@ Ctrl+Shift+P，打幾個字就能執行指令	Type to run commands (Ctrl+Shift+P
 移除標籤	Remove tag
 工具	Tools
 在終端機中開啟	Open in Terminal
+以 Code 開啟	Open with Code
 顯示更多選項	Show more options
 加入暫存籃	Add to shelf
 批次重新命名…	Batch rename…

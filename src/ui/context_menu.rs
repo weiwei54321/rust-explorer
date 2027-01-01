@@ -228,11 +228,11 @@ fn for_items(i: &Info) -> Menu {
     if let Some(d) = dir {
         v.push(Item::cmd(g::TERMINAL, tr!("在終端機中開啟"), "", Action::OpenTerminal(d.clone())));
         if i.vscode {
-            v.push(Item { tint: Some(Color32::from_rgb(0x22, 0x9A, 0xE8)), ..Item::cmd(g::FILE, "Open With Code", "", Action::OpenWithCode(d)) });
+            v.push(Item { tint: Some(Color32::from_rgb(0x22, 0x9A, 0xE8)), ..Item::cmd(g::FILE, tr!("以 Code 開啟"), "", Action::OpenWithCode(d)) });
         }
     } else if let Some(f) = &file {
         if i.vscode {
-            v.push(Item { tint: Some(Color32::from_rgb(0x22, 0x9A, 0xE8)), ..Item::cmd(g::FILE, "Open With Code", "", Action::OpenWithCode(f.clone())) });
+            v.push(Item { tint: Some(Color32::from_rgb(0x22, 0x9A, 0xE8)), ..Item::cmd(g::FILE, tr!("以 Code 開啟"), "", Action::OpenWithCode(f.clone())) });
         }
     }
     v.push(Item::cmd(g::PROPERTIES, tr!("內容"), "Alt+Enter", Action::Properties(i.paths.clone())));
@@ -326,7 +326,7 @@ fn background(i: &Info) -> Menu {
         ));
         v.push(Item::cmd(g::TERMINAL, tr!("在終端機中開啟"), "", Action::OpenTerminal(d.clone())));
         if i.vscode {
-            v.push(Item { tint: Some(Color32::from_rgb(0x22, 0x9A, 0xE8)), ..Item::cmd(g::FILE, "Open With Code", "", Action::OpenWithCode(d.clone())) });
+            v.push(Item { tint: Some(Color32::from_rgb(0x22, 0x9A, 0xE8)), ..Item::cmd(g::FILE, tr!("以 Code 開啟"), "", Action::OpenWithCode(d.clone())) });
         }
         let more = tools(i, false);
         if !more.is_empty() {

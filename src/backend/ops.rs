@@ -2133,25 +2133,24 @@ pub fn open_with(hwnd: isize, path: &Path) {
     });
 }
 
-/// Locate a VS Code installation without relying solely on PATH.
+/// Locate VS Code through its registered executable path. Cache both hits and misses:
+/// this function is called while building context menus and must stay inexpensive.
 pub fn vscode_executable() -> Option<PathBuf> {
-    let mut candidates = Vec::new();
-    if let Some(local) = std::env::var_os("LOCALAPPDATA") {
-        candidates.push(PathBuf::from(local).join(r"Programs\Microsoft VS Code\Code.exe"));
-    }
-    if let Some(program_files) = std::env::var_os("ProgramFiles") {
-        candidates.push(PathBuf::from(program_files).join(r"Microsoft VS Code\Code.exe"));
-    }
-    if let Some(program_files) = std::env::var_os("ProgramFiles(x86)") {
-        candidates.push(PathBuf::from(program_files).join(r"Microsoft VS Code\Code.exe"));
-    }
-    if let Some(found) = candidates.into_iter().find(|p| p.is_file()) {
-        return Some(found);
-    }
-    let output = std::process::Command::new("where.exe").arg("code.exe").output().ok()?;
-    let path = String::from_utf8_lossy(&output.stdout).lines().next()?.trim().to_owned();
-    let found = PathBuf::from(path);
-    found.is_file().then_some(found)
+    static VSCODE: std::sync::OnceLock<Option<PathBuf>> = std::sync::OnceLock::new();
+    VSCODE
+        .get_or_init(|| {
+            use windows::Win32::System::Registry::{HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE};
+
+            let key = r"Software\Microsoft\Windows\CurrentVersion\App Paths\Code.exe";
+            [HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE]
+                .into_iter()
+                .find_map(|root| {
+                    let value = super::places::registry_string_at(root, key, "")?;
+                    let path = PathBuf::from(super::places::expand_env(value.trim().trim_matches('"')));
+                    (path.is_absolute() && path.is_file()).then_some(path)
+                })
+        })
+        .clone()
 }
 
 /// Open a file or folder in Visual Studio Code when installed.
